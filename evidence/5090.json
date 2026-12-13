@@ -1,0 +1,55 @@
+{
+  "date": "2026-12-13",
+  "device": "RTX 5090",
+  "engine": "8d8d559fee34e4c255ce4be246b7b1e7ba82e29c",
+  "units": "decode tokens/s",
+  "scores": "maths = GSM8K, knowledge = MMLU",
+  "source": "swiftsb-5090/results/<run>/oneuser.txt and orchestrate.log",
+  "runs": {
+    "A_be_mtp_live": {
+      "one_user": {
+        "mode": "greedy",
+        "think": false,
+        "code": 706.2,
+        "prose": 470.9,
+        "chat": 543.8,
+        "other": 401.9
+      },
+      "source_sha256": "e48c389ee7b4ba0c1851acbb77fae05749a67531b38ed31fda132b5fad3e6ff7",
+      "scores": {
+        "maths": "196/200",
+        "knowledge": "297/400"
+      }
+    },
+    "C_sb_mtp": {
+      "one_user": {
+        "mode": "greedy",
+        "think": false,
+        "code": 714.9,
+        "prose": 479.6,
+        "chat": 563.6,
+        "other": 398.8
+      },
+      "source_sha256": "79e471c1a6b255bcc9bb0cc28621a18739ba9d2e351f1152f9fae9cfba7f3464",
+      "scores": {
+        "maths": "195/200",
+        "knowledge": "294/400"
+      }
+    },
+    "D_swiftsb_mtp": {
+      "one_user": {
+        "mode": "greedy",
+        "think": false,
+        "code": 753.4,
+        "prose": 505.3,
+        "chat": 551.1,
+        "other": 407.2
+      },
+      "source_sha256": "b843f28294afacc8f3510eaec06683d9c2e1661a4df0858281bd44f673031697",
+      "scores": {
+        "maths": "195/200",
+        "knowledge": "298/400"
+      }
+    }
+  }
+}

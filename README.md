@@ -20,7 +20,7 @@ tags:
 
 # Optimus Crime
 
-**Qwen4-35B-A3B at 753 tok/s on one RTX 5090: Swift's shorter thinking plus Spellbreaker's uncensor edit, NVFP4 experts,
+**Qwen4-35B-A3B at 753 code and 505 prose tok/s on one RTX 5090: Swift's shorter thinking plus Spellbreaker's uncensor edit, NVFP4 experts,
 Qwen's 7 Dec MTP drafter, 524K context in 32 GB.**
 
 ```bash
@@ -39,13 +39,23 @@ starts an OpenAI-compatible server on `127.0.0.1:8004` and asks it one question.
 `HF_TOKEN` first and clone this repo with `gh repo clone Blackwellboy/qwen4-optimus-crime` instead of the `curl` line, then run
 `bash install.sh`.
 
+## Installation checks and recovery
+
+For a private checkout, set HF_TOKEN in your environment and run `bash install.sh` or `.\install.ps1` from the clone. Public download commands above require public GitHub access. Windows uses the sibling script when run from disk.
+
+- Choose a physical index with `OC_GPU=1`. The default is the first compatible card. Check the selected card is available first. The launcher saves its GPU UUID. Use absolute Linux paths without spaces.
+- Downloads require the exact SHA256SUMS digest pinned in install.sh. The default is [model commit 42ff13d2](https://huggingface.co/BlackwellBoy/Qwen4-35B-A3B-Optimus-Crime/tree/42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2). The installer records the downloaded revision in `model/.oc-revision`. For a repeatable reinstall set `OC_HF_REVISION` to that full 40-character SHA. An incomplete upload, changed manifest or missing shard fails closed. Existing local packs also require the release manifest.
+- `OC_DRY_RUN=1` still builds and writes files. Use a separate directory for staging. An active service, an occupied port on startup or an existing service unit in service mode blocks installation. Keep prior deployments separate.
+- The server must report the requested model ID, qwengine owner and context and return a nonempty answer under that ID. Only then is the new user unit enabled at login. Startup failure removes the new service or terminates the new background process group and restores any previous launcher. Downloaded files and build changes remain.
+- Run `python3 -m unittest discover -s tests -v` and `pwsh -NoProfile -File tests/windows.ps1` for offline checks. The tests simulate external tools and model data. GPU performance comes from the [original measurement records](evidence/5090.json).
+
 ## Overview
 
 Optimus Crime serves Qwen4-35B-A3B (35B total, 3B active MoE) on a single RTX 5090 with
 [qwengine](https://github.com/satellitedown/qwengine). The routed experts are our own NVFP4 quantization of the original
 model; the attention weights are UkisAI's Swift post-train with Spellbreaker's uncensor edit added; the drafter is the MTP head
 from Qwen's 7 Dec 2026 update. Compared with our previous 5090 build (BE, same engine, same run) it writes about 7% faster,
-thinks about 16% less, and scores the same on GSM8K and MMLU. It has served the 5090 on our PC since 13 Dec 2026.
+thinks about 16% less, and scores similarly on GSM8K and MMLU. It has served the 5090 on our PC since 13 Dec 2026.
 
 Sister builds: [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway) and
 [Grand Theft Autoregressive](https://github.com/Blackwellboy/qwen4-grand-theft-autoregressive) (the same Swift + Spellbreaker

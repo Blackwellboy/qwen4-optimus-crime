@@ -21,9 +21,10 @@
 set -euo pipefail
 
 HF_REPO="BlackwellBoy/Qwen4-35B-A3B-Optimus-Crime"
-HF_REVISION="${OC_HF_REVISION:-main}"
+HF_REVISION="${OC_HF_REVISION:-42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2}"
+MANIFEST_SHA=8f001637e742ccd6643af192587ce64819c5442d36198d7652af4bcd4d1143d2
 QWENGINE_REPO="https://github.com/satellitedown/qwengine.git"
-QWENGINE_COMMIT="8d8d559"
+QWENGINE_COMMIT="8d8d559fee34e4c255ce4be246b7b1e7ba82e29c"
 CUDA_VERSION="13.4.92"
 CUDA_PACKAGES=(nvidia-cuda-nvcc==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-nvvm==13.4.92 nvidia-cuda-runtime==13.4.92
   nvidia-cuda-cccl==13.3.4.3.1 nvidia-nvtx==13.4.92 nvidia-cublas==13.8.0.4)
@@ -59,10 +60,31 @@ command -v nvidia-smi >/dev/null || fail "nvidia-smi not found. Install the NVID
 gpus="$(nvidia-smi --query-gpu=index,name,compute_cap,memory.total,driver_version --format=csv,noheader,nounits)" \
   || fail "nvidia-smi failed; fix the driver first."
 printf '%s\n' "$gpus"
-driver="$(head -n1 <<<"$gpus" | awk -F', ' '{print $5}')"
-(( ${driver%%.*} >= MIN_DRIVER )) || fail "Driver $driver is too old; CUDA 13 needs $MIN_DRIVER or newer."
-awk -F', ' -v m="$MIN_GPU_MIB" '$3=="12.0" && $4+0>=m {f=1} END{exit !f}' <<<"$gpus" \
-  || fail "No RTX 5090-class GPU found (compute capability 12.0 with >= 32 GB). qwengine's kernels need sm_120a."
+[[ -z "${CUDA_VISIBLE_DEVICES:-}" || -n "${OC_GPU:-}" ]] || fail "CUDA_VISIBLE_DEVICES already set. Specify the permitted physical OC_GPU explicitly."
+GPU=""
+while IFS=, read -r idx name cap memory driver; do
+  idx=${idx// /}; cap=${cap// /}; memory=${memory// /}; driver=${driver// /}
+  [[ -z "${OC_GPU:-}" || "$idx" == "$OC_GPU" ]] || continue
+  [[ "$cap" == 12.0 && "$memory" =~ ^[0-9]+$ ]] || continue
+  (( memory >= MIN_GPU_MIB && ${driver%%.*} >= MIN_DRIVER )) || continue
+  GPU="$idx"; break
+done <<< "$gpus"
+[[ -n "$GPU" ]] || fail "No eligible GPU (sm_120, 32 GB, driver 580+). Check OC_GPU."
+GPU_UUID=$(nvidia-smi -i "$GPU" --query-gpu=uuid --format=csv,noheader)
+[[ "$GPU_UUID" =~ ^GPU-[a-fA-F0-9-]+$ ]] || fail "Cannot identify GPU $GPU."
+echo "Selected GPU $GPU ($GPU_UUID)"
+[[ "$OC_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( OC_PORT <= 65535 )) || fail "Invalid OC_PORT"
+[[ "$OC_HOST" =~ ^[a-zA-Z0-9.-]+$ && "$OC_MODEL_ID" =~ ^[a-zA-Z0-9_./-]+$ ]] || fail "Invalid host or model ID."
+[[ "$OC_CTX" =~ ^[1-9][0-9]*$ && "$OC_THINK_BUDGET" =~ ^[0-9]+$ && "$OC_KV" =~ ^[a-zA-Z0-9_]+$ ]] || fail "Invalid context, budget or KV format."
+[[ "$OC_DIR" =~ ^/[a-zA-Z0-9_./-]+$ && "$MODEL_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "Use absolute Linux paths without spaces or special characters."
+if systemctl --user is-active --quiet "$SERVICE.service" 2>/dev/null; then fail "Service already active. Leave it running or stop it before installing."; fi
+if [[ "${OC_DRY_RUN:-0}" != 1 ]]; then
+  python3 - "$OC_HOST" "$OC_PORT" <<'PYPORT'
+import socket, sys
+with socket.socket() as sock:
+    sock.bind((sys.argv[1], int(sys.argv[2])))
+PYPORT
+fi
 mkdir -p "$OC_DIR"
 free_gb=$(( $(df -Pk -- "$OC_DIR" | awk 'NR==2{print $4}') / 1048576 ))
 need_gb=$(( MODEL_GB + 6 )); [[ -n "${OC_MODEL_DIR:-}" ]] && need_gb=6
@@ -75,7 +97,7 @@ say "Build tools and huggingface_hub (in $TOOLS)"
 "$TOOLS/bin/python" -m pip install -q --upgrade pip
 "$TOOLS/bin/python" -m pip install -q 'huggingface_hub[hf_xet]>=1.0' "${BUILD_TOOLS[@]}"
 
-if [[ -x "$SERVER" && "$(git -C "$QW" rev-parse --short=7 HEAD 2>/dev/null)" == "$QWENGINE_COMMIT" ]]; then
+if [[ -x "$SERVER" && "$(git -C "$QW" rev-parse HEAD 2>/dev/null)" == "$QWENGINE_COMMIT" ]]; then
   say "qwengine $QWENGINE_COMMIT is already built"
 else
   say "qwengine $QWENGINE_COMMIT (Apache-2.0, github.com/satellitedown/qwengine)"
@@ -113,79 +135,153 @@ fi
 # ---- 3. weights ----------------------------------------------------------------------------------
 if [[ -z "${OC_MODEL_DIR:-}" ]]; then
   say "Downloading $HF_REPO into $MODEL_DIR (about $MODEL_GB GB; rerun to resume)"
-  HF_HUB_ENABLE_HF_TRANSFER=0 "$TOOLS/bin/python" - "$HF_REPO" "$HF_REVISION" "$MODEL_DIR" <<'PY'
+  HF_HUB_ENABLE_HF_TRANSFER=0 "$TOOLS/bin/python" - "$HF_REPO" "$HF_REVISION" "$MODEL_DIR" "$MANIFEST_SHA" <<'PY'
 import sys
-from huggingface_hub import snapshot_download
-from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+import hashlib, pathlib, re
+from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError, EntryNotFoundError
 repo, rev, out = sys.argv[1:4]
 try:
-    snapshot_download(repo, revision=rev, local_dir=out, max_workers=8)
+    # Verify the release identity before transferring any shards.
+    api = HfApi()
+    if not re.fullmatch("[0-9a-f]{40}", rev):
+        sys.exit("Expected a full Hugging Face commit SHA.")
+    path = hf_hub_download(repo, "SHA256SUMS", revision=rev)
+    if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() != sys.argv[4]:
+        sys.exit("Wrong release manifest. Select the matching commit with OC_HF_REVISION.")
+    expected = {line[66:] for line in pathlib.Path(path).read_text().splitlines()}
+    present = set(api.list_repo_files(repo, revision=rev))
+    if not expected <= present:
+        sys.exit("Incomplete upload. Missing release files. Retry after publication.")
+    print(f"Downloading verified release {rev}")
+    snapshot_download(repo, revision=rev, local_dir=out, max_workers=8, allow_patterns=sorted(expected | {"SHA256SUMS"}))
+    pathlib.Path(out, ".oc-revision").write_text(rev + "\n")
+except EntryNotFoundError:
+    sys.exit("Release manifest missing. Retry after upload or check OC_HF_REVISION.")
 except (RepositoryNotFoundError, GatedRepoError):
     sys.exit(f"Cannot open {repo}. While it is private, set HF_TOKEN to a token that can read it.")
 PY
 fi
 say "Checking every file against SHA256SUMS"
 [[ -f "$MODEL_DIR/SHA256SUMS" ]] || fail "$MODEL_DIR/SHA256SUMS is missing."
+[[ "$(sha256sum "$MODEL_DIR/SHA256SUMS" | cut -d' ' -f1)" == "$MANIFEST_SHA" ]] || fail "Wrong Optimus Crime manifest."
 (cd "$MODEL_DIR" && sha256sum --quiet -c SHA256SUMS) || fail "Hash check failed. Delete the bad file(s) above and rerun to fetch them again."
 echo "All $(wc -l < "$MODEL_DIR/SHA256SUMS") files match."
 
 # ---- 4. start script and service ----------------------------------------------------------------
 say "Writing $OC_DIR/start.sh"
-cat > "$OC_DIR/start.sh" <<EOF
+START="$OC_DIR/start.sh"
+UNIT="$HOME/.config/systemd/user/$SERVICE.service"
+stage=$(mktemp -d "$OC_DIR/.install.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+cat > "$stage/start.sh" <<EOF
 #!/usr/bin/env bash
 # Optimus Crime: the flags it was measured with (qwengine $QWENGINE_COMMIT; spec auto picks the MTP head; $OC_KV KV cache).
 set -u
+export CUDA_VISIBLE_DEVICES="$GPU_UUID"
+unset HF_TOKEN
 M="$MODEL_DIR"
 # The n-gram table is read from disk every token; keep it in the page cache (cold = half speed).
 ( F=\$(python3 -c "import json,sys;m=json.load(open(sys.argv[1]+'/model.safetensors.index.json'))['weight_map'];print(' '.join(sorted({sys.argv[1]+'/'+v for k,v in m.items() if 'ngram_embedding' in k})))" "\$M")
+  [[ -n "\$F" ]] || exit 0
   while true; do cat \$F > /dev/null; sleep 300; done ) &
 WARM=\$!; trap 'kill \$WARM 2>/dev/null' EXIT
 "$SERVER" --model-dir "\$M" --host $OC_HOST --port $OC_PORT --model-id $OC_MODEL_ID \\
   --ctx $OC_CTX --kv $OC_KV --spec auto --default-thinking-budget $OC_THINK_BUDGET "\$@"
 EOF
-chmod +x "$OC_DIR/start.sh"
-
+chmod +x "$stage/start.sh"
 if [[ "${OC_DRY_RUN:-0}" == 1 ]]; then
-  say "Dry run: installed and checked, not started. Start it with: $OC_DIR/start.sh"
+  mv "$stage/start.sh" "$START"
+  say "Installed and checked. Start with $START"
   exit 0
 fi
 
-free_vram=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -n1)
-(( free_vram >= 30000 )) || fail "Only $free_vram MiB of GPU memory is free; something else is using the card. Stop it, then run $OC_DIR/start.sh."
+free_vram=$(nvidia-smi -i "$GPU" --query-gpu=memory.free --format=csv,noheader,nounits)
+[[ "$free_vram" =~ ^[0-9]+$ ]] && (( free_vram >= 30000 )) || fail "GPU $GPU has only $free_vram MiB free."
 
 use_service=0
-if [[ "${OC_NO_SERVICE:-0}" != 1 ]] && systemctl --user show-environment >/dev/null 2>&1; then use_service=1; fi
+if [[ "${OC_NO_SERVICE:-0}" != 1 ]] && systemctl --user show-environment >/dev/null 2>&1; then
+  use_service=1
+  mkdir -p "$(dirname "$UNIT")"
+  [[ ! -e "$UNIT" && ! -L "$UNIT" ]] || fail "$UNIT already exists. Back it up and move it aside before installing."
+fi
+[[ ! -L "$START" && ! -d "$START" ]] || fail "Unexpected launcher path."
+if [[ -f "$START" ]]; then cp -p "$START" "$stage/previous"; fi
+pid=""
+rollback() {
+  rc=$?
+  trap - EXIT
+  set +e
+  if (( rc != 0 )); then
+    echo "Startup failed. Rolling back the new launcher and service." >&2
+    if (( use_service )); then
+      systemctl --user disable --now "$SERVICE"
+      rm -f -- "$UNIT"
+      systemctl --user daemon-reload
+    elif [[ -n "$pid" ]]; then
+      kill -TERM -- "-$pid" 2>/dev/null
+    fi
+    if [[ -f "$stage/previous" ]]; then mv "$stage/previous" "$START"; else rm -f -- "$START"; fi
+  fi
+  rm -rf -- "$stage"
+  exit "$rc"
+}
+trap rollback EXIT
+trap 'exit 130' INT TERM
+mv "$stage/start.sh" "$START"
 if (( use_service )); then
-  say "Starting the $SERVICE user service"
-  mkdir -p "$HOME/.config/systemd/user"
-  cat > "$HOME/.config/systemd/user/$SERVICE.service" <<EOF
+  cat > "$UNIT" <<UNITFILE
 [Unit]
-Description=Optimus Crime (Qwen4-35B-A3B Swift + Spellbreaker) on qwengine, port $OC_PORT
-
+Description=Optimus Crime on qwengine, port $OC_PORT
 [Service]
-ExecStart=$OC_DIR/start.sh
+ExecStart=$START
 Restart=on-failure
 RestartSec=15
 StandardOutput=append:$OC_DIR/server.log
 StandardError=append:$OC_DIR/server.log
-
 [Install]
 WantedBy=default.target
-EOF
+UNITFILE
   systemctl --user daemon-reload
-  systemctl --user enable --now "$SERVICE"
+  systemctl --user start "$SERVICE"
 else
-  say "Starting in the background (log: $OC_DIR/server.log)"
-  nohup "$OC_DIR/start.sh" >> "$OC_DIR/server.log" 2>&1 < /dev/null &
+  command -v setsid >/dev/null || fail "Need setsid for background mode."
+  nohup setsid "$START" >> "$OC_DIR/server.log" 2>&1 < /dev/null &
+  pid=$!
 fi
 
-# ---- 5. smoke test -------------------------------------------------------------------------------
-say "Waiting for the server (loading 48 GB takes about a minute)"
-for _ in $(seq 1 120); do curl -fs "http://$OC_HOST:$OC_PORT/health" >/dev/null 2>&1 && break; sleep 3; done
-curl -fs "http://$OC_HOST:$OC_PORT/health" >/dev/null || fail "Not up after 6 minutes; see $OC_DIR/server.log."
-reply="$(curl -fs "http://$OC_HOST:$OC_PORT/v1/chat/completions" -H 'Content-Type: application/json' \
-  -d "{\"model\":\"$OC_MODEL_ID\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ready.\"}],\"max_tokens\":20,\"chat_template_kwargs\":{\"enable_thinking\":false}}")"
-python3 -c 'import json,sys; print("Model says:", json.loads(sys.argv[1])["choices"][0]["message"]["content"].strip())' "$reply"
-say "Done. OpenAI-compatible API at http://$OC_HOST:$OC_PORT/v1 (model \"$OC_MODEL_ID\")"
-(( use_service )) && echo "Stop: systemctl --user stop $SERVICE   Logs: $OC_DIR/server.log"
+base="http://$OC_HOST:$OC_PORT"
+check_process() {
+  if (( use_service )); then
+    systemctl --user is-active --quiet "$SERVICE" || fail "Service exited."
+  else
+    kill -0 "$pid" 2>/dev/null || fail "Server exited."
+  fi
+}
+get() { curl --noproxy '*' --max-time 5 -fsS "$base/$1"; }
+for _ in $(seq 1 120); do
+  check_process
+  if get health >/dev/null 2>&1; then break; fi
+  sleep 3
+done
+get health >/dev/null || fail "Server unavailable. See $OC_DIR/server.log."
+get v1/models | python3 -c '
+import json,sys
+models=json.load(sys.stdin)["data"]
+if not any(m.get("id")==sys.argv[1] and m.get("owned_by")=="qwengine" and m.get("max_model_len")==int(sys.argv[2]) for m in models):
+    sys.exit("Unexpected model ID, engine or context")
+' "$OC_MODEL_ID" "$OC_CTX"
+curl --noproxy '*' --max-time 90 -fsS "$base/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$OC_MODEL_ID\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ready.\"}],\"max_tokens\":20,\"chat_template_kwargs\":{\"enable_thinking\":false}}" |
+python3 -c '
+import json,sys
+reply=json.load(sys.stdin)
+content=reply["choices"][0]["message"]["content"].strip()
+if reply.get("model")!=sys.argv[1] or not content:
+    sys.exit("Wrong response model or empty completion")
+print("Model says:",content)
+' "$OC_MODEL_ID"
+check_process
+if (( use_service )); then systemctl --user enable "$SERVICE"; fi
+say "Done. OpenAI-compatible API at $base/v1 ($OC_MODEL_ID)"
 exit 0

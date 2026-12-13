@@ -1,21 +1,30 @@
-# Optimus Crime installer for Windows: runs install.sh inside WSL2 (Ubuntu).
-#   irm https://raw.githubusercontent.com/Blackwellboy/qwen4-optimus-crime/main/install.ps1 | iex
-# Needs WSL2 with a Linux distro and an NVIDIA driver 580+ on Windows (WSL uses the Windows driver).
-# Settings pass through: set $env:HF_TOKEN, $env:OC_PORT, $env:OC_CTX ... before running.
-$ErrorActionPreference = 'Stop'
-if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
-    Write-Host 'WSL is not installed. In an admin PowerShell run: wsl --install -d Ubuntu  then reboot and run this again.'
-    return
+# Prefer a checked-out copy for private repositories. Use bash in WSL2.
+& {
+    $ErrorActionPreference = 'Stop'
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        throw 'Install WSL2 first with wsl --install -d Ubuntu.'
+    }
+    & wsl.exe -e true
+    if ($LASTEXITCODE -ne 0) { throw 'Open a working WSL distro before installing.' }
+    & wsl.exe -e bash -lc 'nvidia-smi -L'
+    if ($LASTEXITCODE -ne 0) { throw 'WSL cannot see the GPU. Check the Windows driver.' }
+    $names = 'HF_TOKEN','OC_HF_REVISION','OC_GPU','OC_DIR','OC_PORT','OC_HOST','OC_CTX','OC_KV','OC_MODEL_ID','OC_MODEL_DIR','OC_DRY_RUN','OC_NO_SERVICE','OC_THINK_BUDGET'
+    $original = $env:WSLENV
+    try {
+        $pass = ($names | Where-Object { Test-Path "env:$_" }) -join ':'
+        $env:WSLENV = (@($original, $pass) | Where-Object { $_ }) -join ':'
+        if ($PSScriptRoot) {
+            $file = Join-Path $PSScriptRoot 'install.sh'
+            if (-not (Test-Path -LiteralPath $file)) { throw 'Missing sibling install.sh' }
+            $linux = & wsl.exe -e wslpath -a -u $file
+            if ($LASTEXITCODE -ne 0 -or -not $linux) { throw 'Cannot translate installer path.' }
+            & wsl.exe -e bash $linux
+        } else {
+            $url = 'https://raw.githubusercontent.com/Blackwellboy/qwen4-optimus-crime/main/install.sh'
+            & wsl.exe -e bash -lc "set -e; f=`$(mktemp); trap 'rm -f -- `$f' EXIT; curl -fsSL $url -o `$f; bash `$f"
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Optimus Crime installation failed (exit $LASTEXITCODE)." }
+    } finally {
+        $env:WSLENV = $original
+    }
 }
-& wsl.exe -e true 2>$null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'WSL has no working Linux distro yet. Run: wsl --install -d Ubuntu  then open Ubuntu once and run this again.'
-    return
-}
-& wsl.exe -e bash -lc 'nvidia-smi -L'
-if ($LASTEXITCODE -ne 0) { Write-Host 'WSL cannot see the GPU. Update the NVIDIA driver on Windows (580 or newer).'; return }
-$names = 'HF_TOKEN','OC_DIR','OC_PORT','OC_HOST','OC_CTX','OC_KV','OC_MODEL_ID','OC_MODEL_DIR','OC_DRY_RUN','OC_NO_SERVICE','OC_THINK_BUDGET'
-$pass = ($names | Where-Object { Test-Path "env:$_" }) -join ':'
-if ($pass) { $env:WSLENV = (@($env:WSLENV, $pass) | Where-Object { $_ }) -join ':' }
-$url = 'https://raw.githubusercontent.com/Blackwellboy/qwen4-optimus-crime/main/install.sh'
-& wsl.exe -e bash -lc "curl -fsSL $url | bash"
