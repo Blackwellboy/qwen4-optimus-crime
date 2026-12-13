@@ -1,0 +1,19 @@
+Third-party components and licences
+
+This repository contains the installer scripts and documentation by BlackwellBoy (Apache-2.0, see LICENSE). The model
+weights it installs are published at https://huggingface.co/BlackwellBoy/Qwen4-35B-A3B-Optimus-Crime and combine the
+following works, each under its own licence:
+
+- Qwen4-35B-A3B and its 7 Dec 2026 MTP head, Copyright Alibaba Cloud (Qwen team). Apache License 2.0.
+  https://huggingface.co/Qwen/Qwen4-35B-A3B
+- Swift-Qwen4-35B-A3B, UkisAI. Apache License 2.0. https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B
+  Modified: the Spellbreaker edit was applied to Swift's attention weights.
+- Spellbreaker uncensoring edit and Qwen4-35B-A3B-uncensored weights, Copyright Ben Carman (benthecarman). MIT License.
+  https://github.com/benthecarman/spellbreaker
+- qwengine inference engine, satellitedown. Apache License 2.0. https://github.com/satellitedown/qwengine
+  (downloaded and built by install.sh at commit 8d8d559; not stored in this repository)
+- NVIDIA CUDA 13.4 toolkit and cuBLAS Python wheels (fetched by install.sh), under the NVIDIA software licence terms shipped
+  with each wheel. NVIDIA Model Optimizer 0.48.0 was used to make the NVFP4 experts (Apache License 2.0).
+
+Modifications: the original weights were quantized (routed experts to NVFP4), and the attention weights replaced by Swift +
+Spellbreaker, by BlackwellBoy as described in README.md. Licence texts: see each project's repository.

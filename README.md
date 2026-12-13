@@ -1,0 +1,183 @@
+---
+license: apache-2.0
+base_model: Qwen/Qwen4-35B-A3B
+pipeline_tag: text-generation
+language:
+- en
+tags:
+- qwen4
+- moe
+- nvfp4
+- rtx-5090
+- blackwell
+- qwengine
+- swift
+- spellbreaker
+- uncensored
+- speculative-decoding
+- mtp
+---
+
+# Optimus Crime
+
+**Qwen4-35B-A3B at 753 tok/s on one RTX 5090: Swift's shorter thinking plus Spellbreaker's uncensor edit, NVFP4 experts,
+Qwen's 7 Dec MTP drafter, 524K context in 32 GB.**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Blackwellboy/qwen4-optimus-crime/main/install.sh | bash
+```
+
+On Windows (runs the same installer inside WSL), in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Blackwellboy/qwen4-optimus-crime/main/install.ps1 | iex
+```
+
+One command checks the card and driver, builds qwengine at the tested commit, downloads the weights from
+[Hugging Face](https://huggingface.co/BlackwellBoy/Qwen4-35B-A3B-Optimus-Crime) (resumable, every file hash-checked),
+starts an OpenAI-compatible server on `127.0.0.1:8004` and asks it one question. While the repos are private, set
+`HF_TOKEN` first and clone this repo with `gh repo clone Blackwellboy/qwen4-optimus-crime` instead of the `curl` line, then run
+`bash install.sh`.
+
+## Overview
+
+Optimus Crime serves Qwen4-35B-A3B (35B total, 3B active MoE) on a single RTX 5090 with
+[qwengine](https://github.com/satellitedown/qwengine). The routed experts are our own NVFP4 quantization of the original
+model; the attention weights are UkisAI's Swift post-train with Spellbreaker's uncensor edit added; the drafter is the MTP head
+from Qwen's 7 Dec 2026 update. Compared with our previous 5090 build (BE, same engine, same run) it writes about 7% faster,
+thinks about 16% less, and scores the same on GSM8K and MMLU. It has served the 5090 on our PC since 13 Dec 2026.
+
+Sister builds: [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway) and
+[Grand Theft Autoregressive](https://github.com/Blackwellboy/qwen4-grand-theft-autoregressive) (the same Swift + Spellbreaker
+weights on a DGX Spark), [Spellbreaking Bad](https://github.com/Blackwellboy/qwen4-spellbreaking-bad),
+[Basalt and Battery](https://github.com/Blackwellboy/qwen4-basalt-and-battery). Earlier 5090 build:
+[qwen4-be-5090](https://github.com/Blackwellboy/qwen4-be-5090).
+
+## Build components
+
+| Component | Source | Revision | sha256 | Licence |
+|---|---|---|---|---|
+| Base model | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `e45bb952` (7 Dec 2026) | | Apache-2.0 |
+| Routed experts | Our NVFP4 (W4A4) of the original BF16: NVIDIA Model Optimizer 0.48.0 (`56e8d564`), local_hessian, 512 x 2,048-token calibration set; n-gram table FP8; every other tensor BF16 bytes of the source | built 4 Dec 2026 | per file: `SHA256SUMS` in the HF repo | Apache-2.0 |
+| Shorter thinking | [ukisai/Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B): attention post-train (30 GDN `in_proj_qkv` / `in_proj_z` / `out_proj`, 10 each `q/k/v/o_proj`) | `b4be5d49` | | Apache-2.0 |
+| Uncensor edit | [benthecarman/Qwen4-35B-A3B-uncensored](https://huggingface.co/benthecarman/Qwen4-35B-A3B-uncensored) (Spellbreaker), applied to Swift as a task vector (Swift + (Spellbreaker − original)) in fp32, rounded to BF16 | `93b43903` | | MIT |
+| Attention overlay | the 130 Swift + Spellbreaker BF16 attention tensors, `swiftsb-attn.safetensors` (2.56 GB); `model.safetensors.index.json` points those names at it | 13 Dec 2026 | `0814ceae6175db1c4fa23be57c795b025b9fed62202291361edb09b7ff5545fd` | Apache-2.0 + MIT |
+| Drafter | Qwen's MTP head from the 7 Dec update (31 `mtp.*` tensors, BF16), `mtp-1207.safetensors` | `e45bb952` | `2d56ba9c6d4148c455d7e009a637976f8e5e9610dace229d6aa934da32d11377` | Apache-2.0 |
+| Engine | [satellitedown/qwengine](https://github.com/satellitedown/qwengine), built with a private CUDA 13.4.92 toolkit | `8d8d559` | | Apache-2.0 |
+| Installer | `install.sh`, `install.ps1` (this repo) | | | Apache-2.0 |
+
+The Hugging Face repo holds the complete runnable folder (about 48 GB: 11 NVFP4 shards, the overlay, the MTP head, tokenizer
+and configs). The shards still contain the previous attention tensors, which the index no longer uses.
+
+## Performance
+
+One RTX 5090 (32 GB), WSL2 on Windows 11, qwengine `8d8d559`, one user, fresh held-out prompts, 13 Dec 2026. All three builds
+ran in the same session with the same harness. Source: `rtx5090/optimus-crime-2026-12-13/` on the findings branch of
+Blackwellboy/qwen4-dense-weight-quant.
+
+| Measure | **Optimus Crime** | Spellbreaker only | BE (previous build) |
+|---|---|---|---|
+| 1 user greedy, thinking off: code / prose / chat / other tok/s | **753 / 505 / 551 / 407** | 715 / 480 / 564 / 399 | 706 / 471 / 544 / 402 |
+| GSM8K 200 / MMLU 400 (greedy, thinking off) | **195 / 298** | 195 / 294 | 196 / 297 |
+| Thinking tokens, 189 paired prompts: mean (median) | **2,318 (1,393)** | 2,765 (1,731) | 2,767 (1,576) |
+
+| Long prompt (fresh text each request) | 2K | 32K | 128K | 250K | 330K | 450K |
+|---|---|---|---|---|---|---|
+| Writing tok/s, median | 587 | 572 | 571 | 503 | 433 | 406 |
+| Time to first word | 0.1 s | 2.4 s | 10.3 s | 19.3 s | 27.1 s | 38.6 s |
+
+| Users at once | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| Total tok/s | 718-784 | 698-769 | 608-693 | 595-674 |
+| Time to first token, median (worst) | 0.03 s | 0.3 s (0.6 s) | 0.9 s (1.8 s) | 2.0 s (4.6 s) |
+
+qwengine runs one request at a time; extra users queue. Uncensor results (judge, labels only) are in the findings file above
+and `quality/REFUSAL-CHECK.md`.
+
+## Memory and context
+
+Served context 524,288 tokens with k8v8 KV cache: about 29.2 GB of the card's 32 GB. Measured ceiling (13 Dec, same tensor
+shapes, BE pack):
+
+| Context, KV cache | GPU memory | Result |
+|---|---|---|
+| **524,288, k8v8 (default)** | 29.2 GB | served |
+| 786,432, k8v4 | 30.4 GB | needle 3/3 at 623K in 55 s; 359-367 tok/s at 552-638K; first word 51-61 s |
+| 786,432, k8v8 | 32.1 GB | too tight, needle not answered in 600 s |
+| 1,048,576, any | 32.1-33.1 GB | does not fit; spills into system RAM |
+
+`OC_CTX=786432 OC_KV=k8v4 bash install.sh` sets up the larger window. Keep about 50 GB of system RAM for the page cache: the
+n-gram table (about 19 GB) is read from disk on every token and the start script keeps it warm (cold, speed halves).
+
+## Quick start
+
+`install.sh` settings: `OC_DIR` (default `~/optimus-crime`), `OC_PORT` (8004), `OC_HOST`, `OC_CTX`, `OC_KV`,
+`OC_MODEL_ID` (`optimus-crime`), `HF_TOKEN`, `OC_MODEL_DIR` (use weights you already have), `OC_DRY_RUN=1` (install and
+check, don't start), `OC_NO_SERVICE=1` (no systemd user service). Needs Linux x86_64 or WSL2, NVIDIA driver 580+, git, curl,
+python3-venv, a C++ compiler (GCC 12-16), about 56 GB of disk. No system CUDA needed; drivers are never touched.
+
+```bash
+curl -s 127.0.0.1:8004/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "optimus-crime", "messages": [{"role": "user", "content": "Write a haiku about a heist."}],
+  "chat_template_kwargs": {"enable_thinking": false}}'
+```
+
+Thinking is on by default (capped at 16,384 tokens; `OC_THINK_BUDGET` changes it). Sampling defaults follow Qwen's
+`generation_config.json` (T 1.0, top_p 0.95, top_k 20).
+
+## Also runs on
+
+| Hardware | How | Measured | Status |
+|---|---|---|---|
+| **RTX 5090 (32 GB)** | this repo | 753 code / 505 prose tok/s | tested |
+| DGX Spark (GB10, 128 GB) | [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway): same Swift + Spellbreaker attention on the ALDRISE engine | 208 code / 107 prose tok/s, 1 user greedy (13 Dec) | tested, private |
+| DGX Spark (GB10, 128 GB) | [Grand Theft Autoregressive](https://github.com/Blackwellboy/qwen4-grand-theft-autoregressive): Basalt engine, also reads images | 181 code / 106 prose tok/s, 1 user greedy (13 Dec) | tested, private |
+| RTX PRO 6000 Blackwell and other sm_120 cards with 32 GB+ | this repo; qwengine supports them | not measured | untested |
+| Smaller cards (8-24 GB) | none for Swift + Spellbreaker yet. A Spellbreaker-only GGUF (IQ4_XS, 31.8 GB) exists privately, without Swift | | not yet |
+
+qwengine targets compute capability 12.0 (sm_120a); its kernels don't run on Hopper, Ampere or Ada cards. On a DGX Spark use the sibling builds above.
+
+## Switching
+
+See [SWITCH.md](SWITCH.md) to move a 5090 that already serves another build to this one, and back.
+
+## Limitations
+
+- One request at a time (qwengine has no batching). Fine for one person or an agent; a queue for teams.
+- Text only: qwengine serves no image input (Grand Theft Autoregressive on a Spark does).
+- Spellbreaker costs about 0.8 points of full MMLU against the original model, mostly maths and physics questions (measured on
+  Spellbreaker's own weights, findings `research/SPELLBREAKER-AB-2026-12-09.md`); MMLU 400 here is level with our previous build.
+- KL against Swift + Spellbreaker BF16 has not been measured.
+- It is uncensored: it will answer requests the original model refuses. You are responsible for how you use it.
+- One card, one day of runs; speed varies a few percent run to run and depends on the n-gram table staying in RAM.
+
+## Credits and licences
+
+- **Qwen team, Alibaba Cloud**: Qwen4-35B-A3B and its 7 Dec 2026 MTP head, Apache-2.0.
+- **UkisAI**: Swift-Qwen4-35B-A3B, Apache-2.0. We modified its weights (added the Spellbreaker edit). Please cite
+  `swift-qwen4-35b-a3b` (UkisAI, 2026).
+- **Spellbreaker** by Ben Carman ([benthecarman/spellbreaker](https://github.com/benthecarman/spellbreaker)): the uncensoring
+  edit and Qwen4-35B-A3B-uncensored weights, MIT.
+- **qwengine** by satellitedown ([satellitedown/qwengine](https://github.com/satellitedown/qwengine)): the inference engine,
+  Apache-2.0.
+- **NVIDIA**: Model Optimizer (NVFP4 quantization) and the CUDA 13.4 toolkit wheels the installer fetches, under NVIDIA's
+  licences.
+- NVFP4 quantization, overlay, installer and measurements: BlackwellBoy, Apache-2.0. Third-party licences: [NOTICE](NOTICE).
+- "Optimus Crime" is BlackwellBoy's own build name, not a Qwen, UkisAI, Spellbreaker or qwengine release.
+
+## Citation
+
+```bibtex
+@misc{blackwellboy2026optimuscrime,
+  title  = {Optimus Crime: Qwen4-35B-A3B with Swift and the Spellbreaker edit on one RTX 5090 (qwengine, NVFP4, MTP)},
+  author = {BlackwellBoy},
+  year   = {2026},
+  url    = {https://huggingface.co/BlackwellBoy/Qwen4-35B-A3B-Optimus-Crime}
+}
+```
+
+Upstream: [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) ·
+[ukisai/Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) ·
+[benthecarman/spellbreaker](https://github.com/benthecarman/spellbreaker) ·
+[benthecarman/Qwen4-35B-A3B-uncensored](https://huggingface.co/benthecarman/Qwen4-35B-A3B-uncensored) ·
+[satellitedown/qwengine](https://github.com/satellitedown/qwengine)
