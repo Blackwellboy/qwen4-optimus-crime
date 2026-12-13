@@ -18,6 +18,8 @@ tags:
 - mtp
 ---
 
+![Optimus Crime: Qwen4 35B uncensored, 753 tok/s, 524K context](assets/hero.jpg)
+
 # Optimus Crime
 
 **Qwen4-35B-A3B at 753 code and 505 prose tok/s on one RTX 5090: Swift's shorter thinking plus Spellbreaker's uncensor edit, NVFP4 experts,
