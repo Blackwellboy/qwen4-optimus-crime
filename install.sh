@@ -85,7 +85,7 @@ else
 
   say "Private CUDA $CUDA_VERSION toolkit (about 2 GB, inside $QW/.cuda-toolkit)"
   "$TOOLS/bin/python" -m pip install -q --target "$QW/.cuda-toolkit" --no-deps --upgrade "${CUDA_PACKAGES[@]}"
-  for pair in "lib lib64" "libcudart.so.13 lib/libcudart.so" "libcublasLt.so.13 lib/libcublasLt.so"; do
+  for pair in "lib lib64" "libcudart.so.13 lib/libcudart.so" "libcublas.so.13 lib/libcublas.so" "libcublasLt.so.13 lib/libcublasLt.so"; do
     set -- $pair; [[ -e "$CUDA_HOME/$2" ]] || ln -s "$1" "$CUDA_HOME/$2"
   done
   [[ "$("$CUDA_HOME/bin/nvcc" --version)" == *"V$CUDA_VERSION"* ]] || fail "The private nvcc is not CUDA $CUDA_VERSION."
