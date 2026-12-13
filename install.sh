@@ -14,7 +14,6 @@
 #   OC_DIR=~/optimus-crime   where everything goes (qwengine/, model/, start.sh)
 #   OC_PORT=8004             port, OC_HOST=127.0.0.1, OC_CTX=524288 (786432 also fits with OC_KV=k8v4)
 #   OC_MODEL_ID=optimus-crime  model name the API reports
-#   HF_TOKEN=hf_...          needed while the Hugging Face repo is private
 #   OC_MODEL_DIR=/path       use weights you already have (still hash-checked) instead of downloading
 #   OC_DRY_RUN=1             do everything except start the server
 #   OC_NO_SERVICE=1          don't write a systemd user service; just start in the background
@@ -159,7 +158,7 @@ try:
 except EntryNotFoundError:
     sys.exit("Release manifest missing. Retry after upload or check OC_HF_REVISION.")
 except (RepositoryNotFoundError, GatedRepoError):
-    sys.exit(f"Cannot open {repo}. While it is private, set HF_TOKEN to a token that can read it.")
+    sys.exit(f"Cannot open {repo} on Hugging Face. Check your connection.")
 PY
 fi
 say "Checking every file against SHA256SUMS"

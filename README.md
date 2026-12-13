@@ -35,13 +35,11 @@ irm https://raw.githubusercontent.com/Blackwellboy/qwen4-optimus-crime/main/inst
 
 One command checks the card and driver, builds qwengine at the tested commit, downloads the weights from
 [Hugging Face](https://huggingface.co/BlackwellBoy/Qwen4-35B-A3B-Optimus-Crime) (resumable, every file hash-checked),
-starts an OpenAI-compatible server on `127.0.0.1:8004` and asks it one question. While the repos are private, set
-`HF_TOKEN` first and clone this repo with `gh repo clone Blackwellboy/qwen4-optimus-crime` instead of the `curl` line, then run
-`bash install.sh`.
+starts an OpenAI-compatible server on `127.0.0.1:8004` and asks it one question.
 
 ## Installation checks and recovery
 
-For a private checkout, set HF_TOKEN in your environment and run `bash install.sh` or `.\install.ps1` from the clone. Public download commands above require public GitHub access. Windows uses the sibling script when run from disk.
+From a clone, run `bash install.sh` or `.\install.ps1`; Windows then uses the sibling script on disk. No login is needed.
 
 - Choose a physical index with `OC_GPU=1`. The default is the first compatible card. Check the selected card is available first. The launcher saves its GPU UUID. Use absolute Linux paths without spaces.
 - Downloads require the exact SHA256SUMS digest pinned in install.sh. The default is [model commit 42ff13d2](https://huggingface.co/BlackwellBoy/Qwen4-35B-A3B-Optimus-Crime/tree/42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2). The installer records the downloaded revision in `model/.oc-revision`. For a repeatable reinstall set `OC_HF_REVISION` to that full 40-character SHA. An incomplete upload, changed manifest or missing shard fails closed. Existing local packs also require the release manifest.
@@ -55,9 +53,9 @@ Optimus Crime serves Qwen4-35B-A3B (35B total, 3B active MoE) on a single RTX 50
 [qwengine](https://github.com/satellitedown/qwengine). The routed experts are our own NVFP4 quantization of the original
 model; the attention weights are UkisAI's Swift post-train with Spellbreaker's uncensor edit added; the drafter is the MTP head
 from Qwen's 7 Dec 2026 update. Compared with our previous 5090 build (BE, same engine, same run) it writes about 7% faster,
-thinks about 16% less, and scores similarly on GSM8K and MMLU. It has served the 5090 on our PC since 13 Dec 2026.
+thinks about 16% less, and scores similarly on GSM8K and MMLU. It is the build our own 5090 serves since 13 Dec 2026.
 
-Sister builds: [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway) and
+Sister builds (private for now): [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway) and
 [Grand Theft Autoregressive](https://github.com/Blackwellboy/qwen4-grand-theft-autoregressive) (the same Swift + Spellbreaker
 weights on a DGX Spark), [Spellbreaking Bad](https://github.com/Blackwellboy/qwen4-spellbreaking-bad),
 [Basalt and Battery](https://github.com/Blackwellboy/qwen4-basalt-and-battery). Earlier 5090 build:
@@ -122,7 +120,7 @@ n-gram table (about 19 GB) is read from disk on every token and the start script
 ## Quick start
 
 `install.sh` settings: `OC_DIR` (default `~/optimus-crime`), `OC_PORT` (8004), `OC_HOST`, `OC_CTX`, `OC_KV`,
-`OC_MODEL_ID` (`optimus-crime`), `HF_TOKEN`, `OC_MODEL_DIR` (use weights you already have), `OC_DRY_RUN=1` (install and
+`OC_MODEL_ID` (`optimus-crime`), `OC_MODEL_DIR` (use weights you already have), `OC_DRY_RUN=1` (install and
 check, don't start), `OC_NO_SERVICE=1` (no systemd user service). Needs Linux x86_64 or WSL2, NVIDIA driver 580+, git, curl,
 python3-venv, a C++ compiler (GCC 12-16), about 56 GB of disk. No system CUDA needed; drivers are never touched.
 
