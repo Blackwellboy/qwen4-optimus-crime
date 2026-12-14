@@ -73,7 +73,7 @@ weights on a DGX Spark; private for now), [Spellbreaking Bad](https://github.com
 | Uncensor edit | [benthecarman/Qwen4-35B-A3B-uncensored](https://huggingface.co/benthecarman/Qwen4-35B-A3B-uncensored) (Spellbreaker), applied to Swift as a task vector (Swift + (Spellbreaker − original)) in fp32, rounded to BF16 | `93b43903` | | MIT |
 | Attention overlay | the 130 Swift + Spellbreaker BF16 attention tensors, `swiftsb-attn.safetensors` (2.56 GB); `model.safetensors.index.json` points those names at it | 13 Dec 2026 | `0814ceae6175db1c4fa23be57c795b025b9fed62202291361edb09b7ff5545fd` | Apache-2.0 + MIT |
 | Drafter | Qwen's MTP head from the 7 Dec update (31 `mtp.*` tensors, BF16), `mtp-1207.safetensors` | `e45bb952` | `2d56ba9c6d4148c455d7e009a637976f8e5e9610dace229d6aa934da32d11377` | Apache-2.0 |
-| Engine | [satellitedown/qwengine](https://github.com/satellitedown/qwengine), built with a private CUDA 13.4.92 toolkit | `8d8d559` | | Apache-2.0 |
+| Engine | [satellitedown/qwengine](https://github.com/satellitedown/qwengine), built with a private CUDA 13.4.92 toolkit | `c1a62a3` (10 Dec 2026; was `8d8d559` until 14 Dec) | | Apache-2.0 |
 | Installer | `install.sh`, `install.ps1` (this repo) | | | Apache-2.0 |
 
 The Hugging Face repo holds the complete runnable folder (about 48 GB: 11 NVFP4 shards, the overlay, the MTP head, tokenizer
@@ -91,10 +91,32 @@ Blackwellboy/qwen4-dense-weight-quant.
 | GSM8K 200 / MMLU 400 (greedy, thinking off) | **195 / 298** | 195 / 294 | 196 / 297 |
 | Thinking tokens, 189 paired prompts: mean (median) | **2,318 (1,393)** | 2,765 (1,731) | 2,767 (1,576) |
 
-| Long prompt (fresh text each request) | 2K | 32K | 128K | 250K | 330K | 450K |
+| Long prompt (fresh text each request), 13 Dec on `8d8d559` | 2K | 32K | 128K | 250K | 330K | 450K |
 |---|---|---|---|---|---|---|
 | Writing tok/s, median | 587 | 572 | 571 | 503 | 433 | 406 |
 | Time to first word | 0.1 s | 2.4 s | 10.3 s | 19.3 s | 27.1 s | 38.6 s |
+
+### 14 Dec 2026: engine update to qwengine `c1a62a3`
+
+Same weights, same harness, same card; the old and new engine measured back to back (three one-user passes each). The
+installer now builds `c1a62a3`.
+
+| Measure | qwengine `8d8d559` | **qwengine `c1a62a3`** |
+|---|---|---|
+| 1 user greedy, thinking off: code / prose tok/s (three passes) | 727-745 / 497-527 | **736-750 / 505-518** |
+| GSM8K 200 / MMLU 400 (greedy, thinking off) | 195 / 298 | **195 / 298** |
+| Greedy answers identical to the 13 Dec run | 600/600 | **600/600** |
+
+| Long prompt, writing tok/s median (time to first word) | 2K | 32K | 128K | 250K | 330K | 450K |
+|---|---|---|---|---|---|---|
+| qwengine `8d8d559` | 590 (0.1 s) | 587 (2.4 s) | 593 (9.8 s) | 580 (18.6 s) | 452 (26.3 s) | 425 (37.7 s) |
+| **qwengine `c1a62a3`** | 594 (0.1 s) | 557 (2.4 s) | 584 (9.8 s) | 575 (18.1 s) | **554 (25.4 s)** | **532 (36.0 s)** |
+
+Short-context speed is unchanged within run-to-run noise; past 300K the new engine writes about 20-25% faster (all four
+text kinds improved). One sample per kind per size, so treat single cells as approximate.
+
+We also tried upstream's DFlash2 drafter (stock and a BE-matched one) on these weights: code was about level with MTP
+(712-807 tok/s) but prose was about 25% slower (375-394), so Optimus Crime stays on MTP. Numbers: [evidence/5090.json](evidence/5090.json).
 
 | Users at once | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|

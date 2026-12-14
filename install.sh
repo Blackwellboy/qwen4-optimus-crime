@@ -23,7 +23,7 @@ HF_REPO="BlackwellBoy/Qwen4-35B-A3B-Optimus-Crime"
 HF_REVISION="${OC_HF_REVISION:-42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2}"
 MANIFEST_SHA=8f001637e742ccd6643af192587ce64819c5442d36198d7652af4bcd4d1143d2
 QWENGINE_REPO="https://github.com/satellitedown/qwengine.git"
-QWENGINE_COMMIT="8d8d559fee34e4c255ce4be246b7b1e7ba82e29c"
+QWENGINE_COMMIT="c1a62a3a3608133bd67b91aabde4379273b08288"
 CUDA_VERSION="13.4.92"
 CUDA_PACKAGES=(nvidia-cuda-nvcc==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-nvvm==13.4.92 nvidia-cuda-runtime==13.4.92
   nvidia-cuda-cccl==13.3.4.3.1 nvidia-nvtx==13.4.92 nvidia-cublas==13.8.0.4)

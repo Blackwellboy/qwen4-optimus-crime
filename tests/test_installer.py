@@ -39,7 +39,7 @@ class Install(unittest.TestCase):
                         OC_DIR=str(self.oc), OC_PORT=str(port), OC_MODEL_DIR=str(self.model))
         self.mock('c++', 'exit 0')
         self.mock('df', 'printf "header\\nfs 0 0 999999999\\n"')
-        self.mock('git', 'echo 8d8d559fee34e4c255ce4be246b7b1e7ba82e29c')
+        self.mock('git', 'echo c1a62a3a3608133bd67b91aabde4379273b08288')
         self.mock('.venv/bin/python', 'exit 0', self.oc)
         self.mock('qwengine/build-install/apps/qwengine-serve', 'exit 0', self.oc)
         self.mock('nvidia-smi', """

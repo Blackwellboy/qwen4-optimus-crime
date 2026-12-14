@@ -51,5 +51,112 @@
         "knowledge": "298/400"
       }
     }
+  },
+  "update_2026_12_14": {
+    "date": "2026-12-14",
+    "device": "RTX 5090",
+    "note": "Same weights and harness; engine moved from 8d8d559 (A0) to c1a62a3 (U1). Three one-user passes each; long context one sample per kind per size.",
+    "runs": {
+      "A0_engine_8d8d559_mtp": {
+        "engine": "8d8d559fee34e4c255ce4be246b7b1e7ba82e29c",
+        "one_user_passes": [
+          {
+            "code": 727.0,
+            "prose": 521.3,
+            "chat": 565.8,
+            "other": 363.9
+          },
+          {
+            "code": 742.6,
+            "prose": 496.7,
+            "chat": 556.2,
+            "other": 393.9
+          },
+          {
+            "code": 745.3,
+            "prose": 527.3,
+            "chat": 580.6,
+            "other": 409.7
+          }
+        ],
+        "long_context_median_tok_s": {
+          "2K": 590,
+          "32K": 587,
+          "128K": 593,
+          "250K": 580,
+          "330K": 452,
+          "450K": 425
+        },
+        "first_word_s": {
+          "2K": 0.1,
+          "32K": 2.4,
+          "128K": 9.8,
+          "250K": 18.6,
+          "330K": 26.3,
+          "450K": 37.7
+        },
+        "scores": {
+          "maths": "195/200",
+          "knowledge": "298/400"
+        },
+        "greedy_text_identical_to_13dec": "600/600",
+        "source_sha256": {
+          "oneuser.txt": "5f78473995cc2815f3fb7770162a674046c39143baf93f1b7a29d9e601c2db0c",
+          "longctx.txt": "2eabc1d8b00919ef4f8a91c4590b88da9179e479880dc9ba14a09b8fe53deef4"
+        }
+      },
+      "U1_engine_c1a62a3_mtp": {
+        "engine": "c1a62a3a3608133bd67b91aabde4379273b08288",
+        "one_user_passes": [
+          {
+            "code": 746.4,
+            "prose": 518.4,
+            "chat": 580.0,
+            "other": 405.1
+          },
+          {
+            "code": 736.0,
+            "prose": 504.8,
+            "chat": 581.2,
+            "other": 389.5
+          },
+          {
+            "code": 750.4,
+            "prose": 514.0,
+            "chat": 579.6,
+            "other": 407.2
+          }
+        ],
+        "long_context_median_tok_s": {
+          "2K": 594,
+          "32K": 557,
+          "128K": 584,
+          "250K": 575,
+          "330K": 554,
+          "450K": 532
+        },
+        "first_word_s": {
+          "2K": 0.1,
+          "32K": 2.4,
+          "128K": 9.8,
+          "250K": 18.1,
+          "330K": 25.4,
+          "450K": 36.0
+        },
+        "scores": {
+          "maths": "195/200",
+          "knowledge": "298/400"
+        },
+        "greedy_text_identical_to_13dec": "600/600",
+        "source_sha256": {
+          "oneuser.txt": "bf92185437949c106574e11d4d23dbf0009ad8d726873ddb2d5a1318f97f3958",
+          "longctx.txt": "57eca67e3dff7564485044376a63e5bfae022f51a7790a5dc5bdc2b48c3999f3"
+        }
+      },
+      "dflash2_checked": {
+        "engine": "c1a62a3a3608133bd67b91aabde4379273b08288",
+        "result": "DFlash2 (stock RadixArk and our BE-matched drafter) vs MTP on these weights: code about level (712-807 vs 736-750), prose about 25% lower (375-394 vs 505-518). MTP kept."
+      }
+    }
   }
 }
