@@ -57,9 +57,9 @@ model; the attention weights are UkisAI's Swift post-train with Spellbreaker's u
 from Qwen's 7 Dec 2026 update. Compared with our previous 5090 build (BE, same engine, same run) it writes about 7% faster,
 thinks about 16% less, and scores similarly on GSM8K and MMLU. It is the build our own 5090 serves since 13 Dec 2026.
 
-Sister builds (private for now): [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway) and
+Sister builds: [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway) (**coming soon** — DGX Spark release candidates in final testing) and
 [Grand Theft Autoregressive](https://github.com/Blackwellboy/qwen4-grand-theft-autoregressive) (the same Swift + Spellbreaker
-weights on a DGX Spark), [Spellbreaking Bad](https://github.com/Blackwellboy/qwen4-spellbreaking-bad),
+weights on a DGX Spark; private for now), [Spellbreaking Bad](https://github.com/Blackwellboy/qwen4-spellbreaking-bad),
 [Basalt and Battery](https://github.com/Blackwellboy/qwen4-basalt-and-battery). Earlier 5090 build:
 [qwen4-be-5090](https://github.com/Blackwellboy/qwen4-be-5090).
 
@@ -140,7 +140,7 @@ Thinking is on by default (capped at 16,384 tokens; `OC_THINK_BUDGET` changes it
 | Hardware | How | Measured | Status |
 |---|---|---|---|
 | **RTX 5090 (32 GB)** | this repo | 753 code / 505 prose tok/s | tested |
-| DGX Spark (GB10, 128 GB) | [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway): same Swift + Spellbreaker attention on the ALDRISE engine | 208 code / 107 prose tok/s, 1 user greedy (13 Dec) | tested, private |
+| DGX Spark (GB10, 128 GB) | [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway): same Swift + Spellbreaker attention on the ALDRISE engine | 208 code / 107 prose tok/s baseline (13 Dec); tuned release candidates in final testing | coming soon |
 | DGX Spark (GB10, 128 GB) | [Grand Theft Autoregressive](https://github.com/Blackwellboy/qwen4-grand-theft-autoregressive): Basalt engine, also reads images | 181 code / 106 prose tok/s, 1 user greedy (13 Dec) | tested, private |
 | RTX PRO 6000 Blackwell and other sm_120 cards with 32 GB+ | this repo; qwengine supports them | not measured | untested |
 | Smaller cards (8-24 GB) | none for Swift + Spellbreaker yet. A Spellbreaker-only GGUF (IQ4_XS, 31.8 GB) exists privately, without Swift | | not yet |
