@@ -15,6 +15,10 @@
 #   OC_PORT=8004             port, OC_HOST=127.0.0.1, OC_CTX=524288 (786432 also fits with OC_KV=k8v4)
 #   OC_MODEL_ID=optimus-crime  model name the API reports
 #   OC_MODEL_DIR=/path       use weights you already have (still hash-checked) instead of downloading
+#   OC_PROFILE=standard      standard: the default. coding: faster code and file edits, long prompts start sooner, several users, images;
+#                            slightly slower prose and thinking. See "The coding profile" in the README.
+#   OC_USERS=4               coding only: requests answered at the same time, 1 to 4
+#   OC_DRAFT_DIR=/path       coding only: use a drafter you already have (still hash-checked)
 #   OC_DRY_RUN=1             do everything except start the server
 #   OC_NO_SERVICE=1          don't write a systemd user service; just start in the background
 set -euo pipefail
@@ -24,6 +28,14 @@ HF_REVISION="${OC_HF_REVISION:-42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2}"
 MANIFEST_SHA=8f001637e742ccd6643af192587ce64819c5442d36198d7652af4bcd4d1143d2
 QWENGINE_REPO="https://github.com/satellitedown/qwengine.git"
 QWENGINE_COMMIT="c1a62a3a3608133bd67b91aabde4379273b08288"
+CODING_COMMIT="9ebc60fed2468f26c6f17504699d852be572229b"  # v2.3
+DRAFT_REPO="BlackwellBoy/Qwen4-35B-A3B-Mix-DFlash2"
+DRAFT_REVISION=0ca5ccef413f7f54aa7fd8826435f47b4990c2d1
+DRAFT_SUMS="62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f  config.json
+862df26e2887e8735b2265e4b9089f605e25e79730ec739a43aef92262df29d8  model.safetensors"
+RAW_URL="https://raw.githubusercontent.com/Blackwellboy/qwen4-optimus-crime/main"
+CODING_PATCH=qwengine-9ebc60f-coding.patch  # our changes to that version, in patches/
+CODING_PATCH_SHA=f9e0013ba7141978a0532023c7b767ba6bca3369739cadc614400b92d15bc763
 CUDA_VERSION="13.4.92"
 CUDA_PACKAGES=(nvidia-cuda-nvcc==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-nvvm==13.4.92 nvidia-cuda-runtime==13.4.92
   nvidia-cuda-cccl==13.3.4.3.1 nvidia-nvtx==13.4.92 nvidia-cublas==13.8.0.4)
@@ -39,9 +51,29 @@ OC_CTX="${OC_CTX:-524288}"
 OC_KV="${OC_KV:-k8v8}"
 OC_MODEL_ID="${OC_MODEL_ID:-optimus-crime}"
 OC_THINK_BUDGET="${OC_THINK_BUDGET:-16384}"
+OC_PROFILE="${OC_PROFILE:-standard}"
 QW="$OC_DIR/qwengine"
 MODEL_DIR="${OC_MODEL_DIR:-$OC_DIR/model}"
 TOOLS="$OC_DIR/.venv"
+EXTRA_GB=0; MIN_FREE_MIB=30000; BUILD_TARGET=(); ENGINE_FLAGS="--spec auto"; ENGINE_ENV=""; DRAFT_NOTE="spec auto picks the MTP head"
+if [[ "$OC_PROFILE" == coding ]]; then
+  OC_USERS="${OC_USERS:-4}"
+  DRAFT_DIR="${OC_DRAFT_DIR:-$OC_DIR/drafter}"
+  QWENGINE_COMMIT="$CODING_COMMIT"
+  QW="$OC_DIR/qwengine-coding-${CODING_PATCH_SHA:0:8}"  # its own folder, so going back to the standard profile needs no rebuild
+  EXTRA_GB=4; MIN_FREE_MIB=31000
+  BUILD_TARGET=(--target qwengine-serve)  # a developer tool in this version does not compile next to an older system CUDA
+  ENGINE_FLAGS="--spec auto --dflash-dir $DRAFT_DIR --slots $OC_USERS --max-active $OC_USERS --max-batch $OC_USERS --snapshots 16"
+  ENGINE_ENV='# Read prompts at the same precision as short steps; this version would otherwise round more from 256 tokens up.
+export QWENGINE_FP8_A8_MIN_T=1000000000
+# Offer fewer guesses than this version does by default; that was about 4% faster on average.
+export QWENGINE_SPEC_CONF=0.5/1
+# Keep several long chats ready, and copy long unchanged stretches of a file in one step.
+export QWENGINE_SNAPSHOT_SPREAD=4 QWENGINE_SLOT_KEEP_TOKENS=32768 QWENGINE_KV_SPILL_MB=8192 QWENGINE_BRANCH_CACHE_MB=0
+export QWENGINE_WIDE_COPY=128
+'
+  DRAFT_NOTE="coding profile, DFlash2 drafter, up to $OC_USERS requests at once"
+fi
 CUDA_HOME="$QW/.cuda-toolkit/nvidia/cu13"
 SERVER="$QW/build-install/apps/qwengine-serve"
 SERVICE=optimus-crime
@@ -76,6 +108,13 @@ echo "Selected GPU $GPU ($GPU_UUID)"
 [[ "$OC_HOST" =~ ^[a-zA-Z0-9.-]+$ && "$OC_MODEL_ID" =~ ^[a-zA-Z0-9_./-]+$ ]] || fail "Invalid host or model ID."
 [[ "$OC_CTX" =~ ^[1-9][0-9]*$ && "$OC_THINK_BUDGET" =~ ^[0-9]+$ && "$OC_KV" =~ ^[a-zA-Z0-9_]+$ ]] || fail "Invalid context, budget or KV format."
 [[ "$OC_DIR" =~ ^/[a-zA-Z0-9_./-]+$ && "$MODEL_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "Use absolute Linux paths without spaces or special characters."
+[[ "$OC_PROFILE" =~ ^(standard|coding)$ ]] || fail "OC_PROFILE must be standard or coding."
+if [[ "$OC_PROFILE" == coding ]]; then
+  [[ "$OC_USERS" =~ ^[1-4]$ ]] || fail "OC_USERS must be 1 to 4."
+  [[ "$DRAFT_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "Use an absolute Linux path without spaces for OC_DRAFT_DIR."
+elif [[ -n "${OC_USERS:-}${OC_DRAFT_DIR:-}" ]]; then
+  fail "OC_USERS and OC_DRAFT_DIR need OC_PROFILE=coding."
+fi
 if systemctl --user is-active --quiet "$SERVICE.service" 2>/dev/null; then fail "Service already active. Leave it running or stop it before installing."; fi
 if [[ "${OC_DRY_RUN:-0}" != 1 ]]; then
   python3 - "$OC_HOST" "$OC_PORT" <<'PYPORT'
@@ -86,7 +125,8 @@ PYPORT
 fi
 mkdir -p "$OC_DIR"
 free_gb=$(( $(df -Pk -- "$OC_DIR" | awk 'NR==2{print $4}') / 1048576 ))
-need_gb=$(( MODEL_GB + 6 )); [[ -n "${OC_MODEL_DIR:-}" ]] && need_gb=6
+need_gb=$(( MODEL_GB + 6 )); [[ -n "${OC_MODEL_DIR:-}" || -f "$MODEL_DIR/.oc-revision" ]] && need_gb=6  # weights already here
+need_gb=$(( need_gb + EXTRA_GB ))
 (( free_gb >= need_gb )) || fail "$OC_DIR has $free_gb GB free; this needs about $need_gb GB."
 echo "Driver $driver, $free_gb GB free in $OC_DIR."
 
@@ -103,6 +143,13 @@ else
   [[ -d "$QW/.git" ]] || git clone --quiet "$QWENGINE_REPO" "$QW"
   git -C "$QW" fetch --quiet origin
   git -C "$QW" -c advice.detachedHead=false checkout --quiet "$QWENGINE_COMMIT"
+  if [[ "$OC_PROFILE" == coding ]]; then
+    say "Our engine changes ($CODING_PATCH)"
+    curl -fsSL "$RAW_URL/patches/$CODING_PATCH" -o "$OC_DIR/$CODING_PATCH"
+    sha256sum --quiet -c <<< "$CODING_PATCH_SHA  $OC_DIR/$CODING_PATCH" || fail "Wrong patch file. Fetch the newest install.sh and rerun."
+    git -C "$QW" reset --quiet --hard "$QWENGINE_COMMIT"; git -C "$QW" clean -fdq src tests  # after an interrupted build
+    git -C "$QW" apply "$OC_DIR/$CODING_PATCH"
+  fi
 
   say "Private CUDA $CUDA_VERSION toolkit (about 2 GB, inside $QW/.cuda-toolkit)"
   "$TOOLS/bin/python" -m pip install -q --target "$QW/.cuda-toolkit" --no-deps --upgrade "${CUDA_PACKAGES[@]}"
@@ -127,7 +174,7 @@ else
   say "Building qwengine ($jobs jobs, a few minutes)"
   (cd "$QW" && "$TOOLS/bin/cmake" --preset install --log-level=WARNING -DCMAKE_MAKE_PROGRAM="$TOOLS/bin/ninja" \
      -DCMAKE_C_COMPILER="$(command -v cc)" -DCMAKE_CXX_COMPILER="$NVCC_HOST" -DCMAKE_CUDA_HOST_COMPILER="$NVCC_HOST" >/dev/null)
-  (cd "$QW" && "$TOOLS/bin/cmake" --build --preset install --parallel "$jobs")
+  (cd "$QW" && "$TOOLS/bin/cmake" --build --preset install "${BUILD_TARGET[@]}" --parallel "$jobs")
   "$SERVER" --help >/dev/null || fail "The built server does not run: $SERVER"
 fi
 
@@ -167,6 +214,19 @@ say "Checking every file against SHA256SUMS"
 (cd "$MODEL_DIR" && sha256sum --quiet -c SHA256SUMS) || fail "Hash check failed. Delete the bad file(s) above and rerun to fetch them again."
 echo "All $(wc -l < "$MODEL_DIR/SHA256SUMS") files match."
 
+if [[ "$OC_PROFILE" == coding ]]; then
+  if [[ -z "${OC_DRAFT_DIR:-}" ]]; then
+    say "Downloading the drafter $DRAFT_REPO into $DRAFT_DIR (0.8 GB)"
+    "$TOOLS/bin/python" - "$DRAFT_REPO" "$DRAFT_REVISION" "$DRAFT_DIR" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+repo, rev, out = sys.argv[1:4]
+snapshot_download(repo, revision=rev, local_dir=out, allow_patterns=["config.json", "model.safetensors"])
+PY
+  fi
+  (cd "$DRAFT_DIR" && sha256sum --quiet -c <<< "$DRAFT_SUMS") || fail "Drafter hash check failed in $DRAFT_DIR. Delete the bad file(s) and rerun."
+fi
+
 # ---- 4. start script and service ----------------------------------------------------------------
 say "Writing $OC_DIR/start.sh"
 START="$OC_DIR/start.sh"
@@ -175,18 +235,18 @@ stage=$(mktemp -d "$OC_DIR/.install.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 cat > "$stage/start.sh" <<EOF
 #!/usr/bin/env bash
-# Optimus Crime: the flags it was measured with (qwengine $QWENGINE_COMMIT; spec auto picks the MTP head; $OC_KV KV cache).
+# Optimus Crime: the flags it was measured with (qwengine $QWENGINE_COMMIT; $DRAFT_NOTE; $OC_KV KV cache).
 set -u
 export CUDA_VISIBLE_DEVICES="$GPU_UUID"
 unset HF_TOKEN
-M="$MODEL_DIR"
+${ENGINE_ENV}M="$MODEL_DIR"
 # The n-gram table is read from disk every token; keep it in the page cache (cold = half speed).
 ( F=\$(python3 -c "import json,sys;m=json.load(open(sys.argv[1]+'/model.safetensors.index.json'))['weight_map'];print(' '.join(sorted({sys.argv[1]+'/'+v for k,v in m.items() if 'ngram_embedding' in k})))" "\$M")
   [[ -n "\$F" ]] || exit 0
   while true; do cat \$F > /dev/null; sleep 300; done ) &
 WARM=\$!; trap 'kill \$WARM 2>/dev/null' EXIT
 "$SERVER" --model-dir "\$M" --host $OC_HOST --port $OC_PORT --model-id $OC_MODEL_ID \\
-  --ctx $OC_CTX --kv $OC_KV --spec auto --default-thinking-budget $OC_THINK_BUDGET "\$@"
+  --ctx $OC_CTX --kv $OC_KV $ENGINE_FLAGS --default-thinking-budget $OC_THINK_BUDGET "\$@"
 EOF
 chmod +x "$stage/start.sh"
 if [[ "${OC_DRY_RUN:-0}" == 1 ]]; then
@@ -196,7 +256,7 @@ if [[ "${OC_DRY_RUN:-0}" == 1 ]]; then
 fi
 
 free_vram=$(nvidia-smi -i "$GPU" --query-gpu=memory.free --format=csv,noheader,nounits)
-[[ "$free_vram" =~ ^[0-9]+$ ]] && (( free_vram >= 30000 )) || fail "GPU $GPU has only $free_vram MiB free."
+[[ "$free_vram" =~ ^[0-9]+$ ]] && (( free_vram >= MIN_FREE_MIB )) || fail "GPU $GPU has only $free_vram MiB free."
 
 use_service=0
 if [[ "${OC_NO_SERVICE:-0}" != 1 ]] && systemctl --user show-environment >/dev/null 2>&1; then
