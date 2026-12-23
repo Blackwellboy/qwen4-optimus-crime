@@ -11,7 +11,12 @@ following works, each under its own licence:
 - Spellbreaker uncensoring edit and Qwen4-35B-A3B-uncensored weights, Copyright Ben Carman (benthecarman). MIT License.
   https://github.com/benthecarman/spellbreaker
 - qwengine inference engine, satellitedown. Apache License 2.0. https://github.com/satellitedown/qwengine
-  (downloaded and built by install.sh at commit c1a62a3; not stored in this repository)
+  (downloaded and built by install.sh at commit c1a62a3, or v2.3 commit 9ebc60f for the coding profile; not stored in this
+  repository)
+  Modified for the coding profile: patches/qwengine-9ebc60f-coding.patch, by BlackwellBoy (Apache License 2.0), changes files under
+  src/ and tests/. install.sh applies it before building.
+- Qwen4-35B-A3B-Mix-DFlash2 drafter (coding profile, fetched by install.sh): an average of BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2 and
+  dari-ai/Qwen4-35B-A3B-DFlash2-Agent, both fine-tuned from RadixArk/Qwen4-35B-A3B-Dflash2. Apache License 2.0.
 - NVIDIA CUDA 13.4 toolkit and cuBLAS Python wheels (fetched by install.sh), under the NVIDIA software licence terms shipped
   with each wheel. NVIDIA Model Optimizer 0.48.0 was used to make the NVFP4 experts (Apache License 2.0).
 

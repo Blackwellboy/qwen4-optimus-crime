@@ -1,0 +1,2390 @@
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index d2bb7e5..59ddcf0 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -11,6 +11,7 @@
+ #include "core/model_dims.h"
+ #include "engine/session.h"
+ #include "engine/speculation.h"
++#include "engine/wide_copy.h"
+ #include "model/batch_runner.h"
+ #include "model/runtime.h"
+ #include "model/step_graph.h"
+@@ -32,6 +33,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <future>
++#include <iterator>
+ #include <limits>
+ #include <mutex>
+ #include <random>
+@@ -54,6 +56,11 @@ double seconds_between(Clock::time_point a, Clock::time_point b) {
+     return std::chrono::duration<double>(b - a).count();
+ }
+ 
++// Environment settings of the slots' prefix cache (defined with the scheduler below).
++std::size_t env_size(const char* name, std::size_t fallback);
++std::size_t kv_spill_budget_bytes();
++std::int32_t slot_keep_tokens();
++
+ std::uint64_t ns_between(Clock::time_point a, Clock::time_point b) {
+     return static_cast<std::uint64_t>(
+         std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+@@ -432,8 +439,22 @@ private:
+     void start_runtime();
+     void process(RequestState& request);
+     std::unique_ptr<ActiveRequest> admit_request(std::shared_ptr<RequestState> rq);
+-    // The idle slot admit_request gives `rq`: deepest live prefix match -> empty -> LRU.
++    // The idle slot admit_request gives `rq`: deepest live prefix match -> empty -> LRU, or, with
++    // QWENGINE_SLOT_KEEP_TOKENS, another slot when the match would cost a long chat its cache
++    // (see engine::pick_slot; copy_shared_prefix then brings the shared part along).
+     std::int32_t select_slot(const RequestState& rq) const;
++    // Whether both slot `from` and a request placed in slot `to` can keep their KV: in VRAM, or
++    // with `from`'s in the host spill budget.
++    bool can_keep_both(const RequestState& rq, std::int32_t from, std::int32_t to) const;
++    // Idle slot other than `slot` whose snapshots let the prompt reuse more than `slot`'s own do,
++    // with that position; {-1, 0} when there is none or QWENGINE_SLOT_KEEP_TOKENS is unset.
++    std::pair<std::int32_t, std::int32_t> shared_prefix_source(
++        std::int32_t slot, std::span<const std::int32_t> prompt,
++        std::span<const engine::VisionSpan> prompt_vision) const;
++    // Makes the bound slot `slot` hold the prefix shared_prefix_source finds, as if it had run it.
++    // The source slot is untouched. On failure the slot is left empty.
++    void copy_shared_prefix(std::int32_t slot, std::span<const std::int32_t> prompt,
++                            std::span<const engine::VisionSpan> prompt_vision);
+     // VRAM admission (multi-slot): whether `rq` may start next to `active` without risking an
+     // OOM. A request reserves its prompt plus the first few 4096-token VMM steps of its output
+     // (reserve_tokens_for) and grows from there turn by turn (vram_gate); every active request
+@@ -457,7 +478,7 @@ private:
+     std::vector<std::int32_t> idle_grown_slots(std::int32_t exclude) const;
+     // Bytes `rq` needs beyond slot `slot`'s mapping: `tokens` KV positions and its images.
+     std::size_t request_growth_bytes(const RequestState& rq, std::int32_t slot,
+-                                     std::int32_t tokens);
++                                     std::int32_t tokens) const;
+     // Releases idle slots' grown KV, least recently used first, and slot `slot`'s own last (only
+     // when its mapping exceeds `tokens`), until `rq`'s growth fits next to `reserved` bytes.
+     // Returns whether it fits; `need` and `free_b` hold the last check's values.
+@@ -494,7 +515,10 @@ private:
+         return !queue.empty() &&
+                (queue.front().get() != admission_logged_ || queue.front()->cancelled.load());
+     }
+-    bool step_decode(ActiveRequest& ar);
++    bool step_decode(ActiveRequest& ar, bool other_active);
++    // One long copy step, when `ar` runs alone and is copying a long stretch of its context
++    // (engine/wide_copy.h). Returns whether it took one; the output is then in `ar.decision`.
++    bool step_wide_copy(ActiveRequest& ar, int room);
+     // Continuous batching (--max-batch > 1): whether `ar` can take a batched decode step now, and
+     // one batched step over 2..max_batch such requests (sets `retired` on those that finished).
+     bool batch_ready(ActiveRequest& ar);
+@@ -520,6 +544,8 @@ private:
+     bool batch_verify_ = false;
+     std::array<int, model::kBatchMaxRows + 1> batch_width_{};
+     std::unique_ptr<engine::SpeculationController> controller_;
++    // Long copy steps (QWENGINE_WIDE_COPY=<widest step>, off by default; step slicing only).
++    engine::WideCopyPolicy wide_policy_{0};
+     using VisionSpan = engine::VisionSpan;
+     struct SlotContext {
+         std::vector<std::int32_t> seq;
+@@ -771,6 +797,13 @@ void Engine::Impl::start_runtime() {
+     ro.enable_vision = options.enable_vision;
+     ro.read_threads  = options.read_threads;
+     ro.slots         = static_cast<std::int32_t>(std::max<std::uint32_t>(1, options.sequence_slots));
++    // Long copy steps run in the step scheduler (--max-active > 1) and need prompt lookup.
++    if (options.max_active > 1 && options.sequence_slots > 1 &&
++        (options.speculative.backend == SpeculativeBackend::Auto ||
++         options.speculative.backend == SpeculativeBackend::Lookup)) {
++        ro.wide_copy = engine::WideCopyPolicy(
++                           static_cast<int>(env_size("QWENGINE_WIDE_COPY", 0))).max_width();
++    }
+     ro.ple_prewarm_partial = true;  // the engine pauses the prewarm while requests run
+ 
+     rt_     = std::make_unique<model::ModelRuntime>(ro);
+@@ -791,6 +824,12 @@ void Engine::Impl::start_runtime() {
+                                    engine::SpeculationController::kMaxLookupDrafts));
+     controller_ = std::make_unique<engine::SpeculationController>(
+         to_mode(options.speculative.backend), max_mtp, max_look);
++    if (rt_->wide_copy_ready()) {
++        wide_policy_ = engine::WideCopyPolicy(rt_->options().wide_copy);
++        spdlog::info("long copy steps: up to {} tokens for a request running alone ({:.1f} MiB)",
++                     wide_policy_.max_width(),
++                     double(rt_->wide_undo_bytes()) / double(1u << 20));
++    }
+     std::uint32_t snapshot_slots = options.snapshots;
+     int integrated               = 0;
+     if (snapshot_slots == EngineOptions{}.snapshots &&
+@@ -800,7 +839,12 @@ void Engine::Impl::start_runtime() {
+         // snapshots for multi-turn agentic / tool-calling reuse.
+         snapshot_slots = 32;
+     }
+-    sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp);
++    // QWENGINE_SNAPSHOT_SPREAD=<tail>: keep the <tail> deepest snapshots and spread the others
++    // over the whole prompt (0, the default: the last `snapshots` boundaries).
++    const auto spread_tail =
++        static_cast<std::uint32_t>(std::min<std::size_t>(env_size("QWENGINE_SNAPSHOT_SPREAD", 0), 256));
++    sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp,
++                                                       spread_tail);
+     if (options.max_branches.has_value()) {
+         sessions_->set_max_branches(*options.max_branches);
+     }
+@@ -812,7 +856,8 @@ void Engine::Impl::start_runtime() {
+         slot_ctx_.reserve(static_cast<std::size_t>(rt_->slot_count()));
+         for (std::int32_t i = 0; i < rt_->slot_count(); ++i) {
+             SlotContext sc;
+-            sc.linear = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp);
++            sc.linear = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp,
++                                                               spread_tail);
+             sc.linear->disable_branch_cache();
+             if (integrated == 0 && i == 0) {
+                 sc.linear->preallocate(rt_->snapshot_bytes());
+@@ -857,6 +902,10 @@ void Engine::Impl::start_runtime() {
+                                     static_cast<std::uint32_t>(rt_->slot_count()));
+         spdlog::info("enabled {} VRAM-resident sequence slots (Tier-0 prefix cache, max_active={})",
+                      rt_->slot_count(), max_act);
++        spdlog::info("prefix cache: {} snapshots of {:.1f} MiB per slot, spread tail {}, chats keep "
++                     "{}+ tokens, {:.0f} MiB host KV spill",
++                     snapshot_slots, double(rt_->snapshot_bytes()) / double(1u << 20), spread_tail,
++                     slot_keep_tokens(), double(kv_spill_budget_bytes()) / double(1u << 20));
+         // Serial serving keeps 2.1's single draft step counter across slots; concurrent serving
+         // counts per slot and separates the slots' draft streams.
+         rt_->set_shared_draft_seq(max_act <= 1);
+@@ -1157,37 +1206,7 @@ void Engine::Impl::process(RequestState& rq) {
+     if (slot_ctx_.size() > 1) {
+         slot_ctx_[static_cast<std::size_t>(active_engine_slot_)].seq        = std::move(seq_);
+         slot_ctx_[static_cast<std::size_t>(active_engine_slot_)].seq_vision = std::move(seq_vision_);
+-        std::int32_t chosen    = -1;
+-        std::int32_t best_live = 0;
+-        if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
+-            for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+-                const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
+-                const std::size_t lcp_i =
+-                    engine::common_prefix_with_vision(sc.seq, prompt, sc.seq_vision, prompt_vision);
+-                const std::int32_t live_i = sc.linear->preview_live_reuse(lcp_i, prompt.size());
+-                if (live_i > best_live) {
+-                    best_live = live_i;
+-                    chosen    = i;
+-                }
+-            }
+-        }
+-        if (chosen < 0) {
+-            for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+-                if (slot_ctx_[static_cast<std::size_t>(i)].seq.empty()) {
+-                    chosen = i;
+-                    break;
+-                }
+-            }
+-        }
+-        if (chosen < 0) {
+-            chosen = 0;
+-            for (std::int32_t i = 1; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+-                if (slot_ctx_[static_cast<std::size_t>(i)].last_use <
+-                    slot_ctx_[static_cast<std::size_t>(chosen)].last_use) {
+-                    chosen = i;
+-                }
+-            }
+-        }
++        const std::int32_t chosen = select_slot(rq);
+         // Serial serving has no VRAM admission: make room as admission does for a lone request
+         // (idle slots' grown KV goes to host RAM or is dropped), so a full-context request in
+         // this slot does not OOM next to the other slots' grown KV.
+@@ -1204,6 +1223,9 @@ void Engine::Impl::process(RequestState& rq) {
+         rt_->bind_slot(chosen);
+         runner_->bind_slot(chosen);
+         bind_lookup(chosen);
++        if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
++            copy_shared_prefix(chosen, prompt, prompt_vision);
++        }
+         auto& sc       = slot_ctx_[static_cast<std::size_t>(chosen)];
+         sc.last_use    = ++slot_clock_;
+         seq_           = std::move(sc.seq);
+@@ -1311,10 +1333,8 @@ void Engine::Impl::process(RequestState& rq) {
+         // long prefill are guaranteed to be evicted before prefill finishes. Only taking the tail
+         // `slots` boundaries yields the identical final snapshot set while avoiding dozens/hundreds
+         // of wasted PCIe D2H copies and GPU stalls (and allowing SWA ring writes to skip earlier chunks).
+-        const std::int32_t snap_slots = static_cast<std::int32_t>(active_linear_->slots());
+-        const std::int32_t min_snap_pos =
+-            snap_slots > 0 ? std::max<std::int32_t>(0, n - snap_slots * engine::kSnapshotInterval)
+-                           : n;
++        // Spread snapshots (QWENGINE_SNAPSHOT_SPREAD) cover the whole prompt instead.
++        const std::int32_t min_snap_pos = active_linear_->first_snapshot_position(n);
+         hooks.min_snapshot_position = min_snap_pos;
+         hooks.after_chunk = [&](std::int32_t position) {
+             if (position < n && position >= min_snap_pos &&
+@@ -1420,6 +1440,7 @@ void Engine::Impl::process(RequestState& rq) {
+         std::copy(std::begin(step.mtp_conf_expected), std::end(step.mtp_conf_expected),
+                   mtp_conf_expected.begin());
+         int mtp_available = step.mtp_count;
++        engine::UnusedDraft unused;
+         decision          = feed(std::span<const TokenId>(&anchor, 1));
+         // Ensure the prompt-end D2H snapshot finishes before decode steps mutate GDN/PLE state.
+         active_linear_->sync_async();
+@@ -1459,6 +1480,7 @@ void Engine::Impl::process(RequestState& rq) {
+                 push_timing();
+                 anchor        = control.back();
+                 mtp_available = 0;
++                unused.clear();
+                 continue;
+             }
+             if (rq.cancelled.load()) {
+@@ -1499,6 +1521,9 @@ void Engine::Impl::process(RequestState& rq) {
+                 drafts = std::span<const std::int32_t>(look.data(), std::size_t(choice.k));
+             }
+ 
++            if (choice.source != engine::SpecSource::Mtp && runner_->dflash())
++                unused.begin(std::span<const std::int32_t>(
++                    mtp_drafts.data(), std::size_t(std::min(mtp_available, kmax))));
+             const model::StepResult r =
+                 runner_->step(anchor, drafts, choice.source == engine::SpecSource::Mtp);
+             const int width = 1 + choice.k;
+@@ -1538,6 +1563,7 @@ void Engine::Impl::process(RequestState& rq) {
+             }
+ 
+             const auto licensed = r.tokens();
++            if (const auto o = unused.commit(licensed)) controller_->record_unused_outcome(*o);
+             seq_.insert(seq_.end(), licensed.begin(), licensed.end());
+             anchor = licensed.back();
+             std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), mtp_drafts.begin());
+@@ -1617,6 +1643,14 @@ std::size_t kv_spill_budget_bytes() {
+     return bytes;
+ }
+ 
++// Tokens an idle slot must stand to lose before a new prompt that shares only its beginning goes
++// to another slot (engine::pick_slot); 0, the default: never.
++std::int32_t slot_keep_tokens() {
++    static const auto tokens = static_cast<std::int32_t>(
++        std::min<std::size_t>(env_size("QWENGINE_SLOT_KEEP_TOKENS", 0), 1u << 30));
++    return tokens;
++}
++
+ // VMM growth step of a request's VRAM reservation.
+ constexpr std::int32_t kReserveStepTokens = 4096;
+ // Positions a decode turn may write past its sequence (a verify step, forced control tokens).
+@@ -1678,6 +1712,14 @@ struct Engine::Impl::ActiveRequest {
+     std::array<float, model::kStepMaxTokens> mtp_conf{};
+     std::array<float, model::kStepMaxTokens> mtp_conf_expected{};
+     int mtp_available = 0;
++    engine::UnusedDraft unused;  // drafts decide() left unused
++    // Long copy steps: whether the request's settings allow them, where it is copying from, the
++    // position the last one ended at (its drafts are still to be made), and totals for the log.
++    bool wide_allowed          = false;
++    engine::CopyTracker copy;
++    std::int32_t undrafted_pos = -1;
++    std::uint32_t wide_steps = 0, wide_misses = 0, wide_tokens = 0;
++    double wide_seconds = 0.0;
+     struct {
+         int width      = 0;
+         double seconds = 0.0;
+@@ -1807,6 +1849,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
+     apply_draft_shape(sampling);
+     apply_spec_relaxed(sampling, options.speculative);
+     ar->relaxed_verify = sampling.spec_relaxed_tau > 0.0f;
++    ar->wide_allowed   = wide_policy_.enabled() && !ar->relaxed_verify;
+ 
+     std::vector<engine::VisionSpan> prompt_vision;
+     prompt_vision.reserve(rq.prompt.images.size());
+@@ -1836,6 +1879,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
+         runner_->bind_slot(chosen);
+         runner_->set_sampling(sampling);
+         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
++            copy_shared_prefix(chosen, prompt, prompt_vision);
+             reused = restore_prefix(*sc.linear, sc.seq, sc.seq_vision, prompt, prompt_vision,
+                                     &sc.spill, &disk_pos);
+         }
+@@ -1898,9 +1942,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
+     ++local_.requests;
+     local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
+ 
+-    const std::int32_t snap_slots = static_cast<std::int32_t>(sc.linear->slots());
+-    ar->min_snap_pos =
+-        snap_slots > 0 ? std::max<std::int32_t>(0, n - snap_slots * engine::kSnapshotInterval) : n;
++    ar->min_snap_pos = sc.linear->first_snapshot_position(n);
+     constexpr std::int32_t kDiskCheckpointStride = 16384;
+     ar->capture_prompt_disk =
+         may_write_disk_cache(sessions_->disk_cache_enabled(), rq) && (n - 1) >= 4096 &&
+@@ -1928,41 +1970,103 @@ std::int32_t Engine::Impl::select_slot(const RequestState& rq) const {
+     for (const auto& img : rq.prompt.images) {
+         prompt_vision.push_back(VisionSpan{img.token_offset, img.token_count, img.image.content_hash});
+     }
+-    // Select an idle VRAM-resident slot: deepest live prefix match -> empty -> LRU.
+-    std::int32_t chosen    = -1;
+-    std::int32_t best_live = 0;
+-    if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
+-        for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+-            const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
+-            if (sc.busy) continue;
+-            const std::size_t lcp_i =
++    const bool reuse = rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse;
++    std::vector<engine::SlotView> slots(slot_ctx_.size());
++    for (std::size_t i = 0; i < slots.size(); ++i) {
++        const SlotContext& sc = slot_ctx_[i];
++        slots[i].busy         = sc.busy;
++        if (sc.busy) continue;
++        slots[i].empty    = sc.seq.empty();
++        slots[i].last_use = sc.last_use;
++        slots[i].newest   = sc.linear->newest_position().value_or(0);
++        if (reuse) {
++            const std::size_t lcp =
+                 engine::common_prefix_with_vision(sc.seq, prompt, sc.seq_vision, prompt_vision);
+-            const std::int32_t live_i = sc.linear->preview_live_reuse(lcp_i, prompt.size());
+-            if (live_i > best_live) {
+-                best_live = live_i;
+-                chosen    = i;
+-            }
++            slots[i].reuse = sc.linear->preview_live_reuse(lcp, prompt.size());
+         }
+     }
+-    if (chosen < 0) {
+-        for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+-            const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
+-            if (!sc.busy && sc.seq.empty()) {
+-                chosen = i;
+-                break;
+-            }
+-        }
++    const engine::SlotPick pick = engine::pick_slot(slots, slot_keep_tokens());
++    // Without room for both, continue in the matching slot: its rewind reuses the prefix in place.
++    if (pick.copy_from >= 0 && !can_keep_both(rq, pick.copy_from, pick.slot)) return pick.copy_from;
++    return pick.slot;
++}
++
++bool Engine::Impl::can_keep_both(const RequestState& rq, std::int32_t from,
++                                 std::int32_t to) const {
++    if (!rt_->state().is_vmm()) return true;
++    const model::ModelState& st = rt_->slot_state(from);
++    const SlotContext& sc       = slot_ctx_[static_cast<std::size_t>(from)];
++    const std::int32_t end =
++        std::min(rt_->slot_position(from) + kTurnLookahead, st.mapped_tokens());
++    if (!sc.spill.empty() || end <= st.initial_tokens()) return true;
++    const std::int32_t tokens = reserve_tokens_for(
++        static_cast<std::int64_t>(rq.prompt.token_ids.size()),
++        rq.options.execution.requested_output_tokens, rt_->options().max_context);
++    std::size_t free_b = 0, total_b = 0;
++    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
++        request_growth_bytes(rq, to, tokens) + admission_margin_bytes() <= free_b) {
++        return true;
+     }
+-    if (chosen < 0) {
+-        for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+-            const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
+-            if (sc.busy) continue;
+-            if (chosen < 0 || sc.last_use < slot_ctx_[static_cast<std::size_t>(chosen)].last_use) {
+-                chosen = i;
+-            }
++    return spill_bytes_ + st.spill_bytes(st.initial_tokens(), end) <= kv_spill_budget_bytes();
++}
++
++std::pair<std::int32_t, std::int32_t> Engine::Impl::shared_prefix_source(
++    std::int32_t slot, std::span<const std::int32_t> prompt,
++    std::span<const engine::VisionSpan> prompt_vision) const {
++    if (slot_keep_tokens() == 0) return {-1, 0};
++    const auto reusable = [&](const SlotContext& sc) {
++        const std::size_t lcp =
++            engine::common_prefix_with_vision(sc.seq, prompt, sc.seq_vision, prompt_vision);
++        return sc.linear->preview_live_reuse(lcp, prompt.size());
++    };
++    std::int32_t from = -1;
++    std::int32_t best = reusable(slot_ctx_[static_cast<std::size_t>(slot)]);
++    for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
++        const SlotContext& sc = slot_ctx_[static_cast<std::size_t>(i)];
++        if (i == slot || sc.busy) continue;
++        if (const std::int32_t p = reusable(sc); p > best) {
++            best = p;
++            from = i;
+         }
+     }
+-    return chosen;
++    return from < 0 ? std::pair{-1, 0} : std::pair{from, best};
++}
++
++void Engine::Impl::copy_shared_prefix(std::int32_t slot, std::span<const std::int32_t> prompt,
++                                      std::span<const engine::VisionSpan> prompt_vision) {
++    const auto [from, position] = shared_prefix_source(slot, prompt, prompt_vision);
++    if (from < 0) return;
++    const auto t0          = Clock::now();
++    SlotContext& dst       = slot_ctx_[static_cast<std::size_t>(slot)];
++    const SlotContext& src = slot_ctx_[static_cast<std::size_t>(from)];
++    // The slot's own sequence is lost here, as in restore_prefix: park it first.
++    if (!dst.seq.empty() && rt_->position() > 0 && rt_->drafter_ring_complete()) {
++        sessions_->park_branch(*rt_, dst.seq, 0, dst.seq_vision, dst.linear.get(),
++                               dst.spill.empty() ? nullptr : &dst.spill);
++    }
++    drop_spill(dst);
++    dst.seq.clear();
++    dst.seq_vision.clear();
++    rt_->reset_sequence();
++    try {
++        if (!src.linear->copy_snapshot_to(*dst.linear, position)) return;
++        model::ModelState& to = rt_->slot_state(slot);
++        // A spilled source holds its first positions in VRAM and the rest in host RAM.
++        to.copy_positions(rt_->slot_state(from),
++                          src.spill.empty() ? position : std::min(position, src.spill.from));
++        if (!src.spill.empty()) to.unspill_positions(src.spill, position);
++    } catch (const std::exception& error) {
++        dst.linear->clear();
++        spdlog::warn("prefix copy from slot {} failed: {}", from, error.what());
++        return;
++    }
++    // Token `position` belongs to the key: an MTP layer's KV below it was built with it.
++    const std::size_t keep = std::min(src.seq.size(), static_cast<std::size_t>(position) + 1);
++    dst.seq.assign(src.seq.begin(), src.seq.begin() + static_cast<std::ptrdiff_t>(keep));
++    std::copy_if(src.seq_vision.begin(), src.seq_vision.end(), std::back_inserter(dst.seq_vision),
++                 [&](const VisionSpan& v) { return static_cast<std::size_t>(v.offset) < keep; });
++    spdlog::info("copied {} shared tokens from slot {} to slot {}, {:.3f}s", position, from, slot,
++                 seconds_between(t0, Clock::now()));
+ }
+ 
+ std::vector<std::int32_t> Engine::Impl::idle_grown_slots(std::int32_t exclude) const {
+@@ -2069,7 +2173,7 @@ std::uint32_t Engine::Impl::propose_lookup(const ActiveRequest& ar,
+ }
+ 
+ std::size_t Engine::Impl::request_growth_bytes(const RequestState& rq, std::int32_t slot,
+-                                               std::int32_t tokens) {
++                                               std::int32_t tokens) const {
+     // Images: the slot's embedding buffer and the encoder's scratch and cache growth.
+     std::size_t vision = 0;
+     if (rq.prompt.has_vision()) {
+@@ -2092,6 +2196,16 @@ bool Engine::Impl::make_room(const RequestState& rq, std::int32_t slot, std::int
+     // releasing it frees nothing the request does not map again).
+     std::vector<std::int32_t> order = idle_grown_slots(slot);
+     const model::ModelState& own    = rt_->slot_state(slot);
++    // A slot whose prefix the request is about to copy goes after the other idle ones.
++    if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
++        std::vector<VisionSpan> vision;
++        for (const auto& img : rq.prompt.images) {
++            vision.push_back(VisionSpan{img.token_offset, img.token_count, img.image.content_hash});
++        }
++        const std::int32_t from = shared_prefix_source(slot, rq.prompt.token_ids, vision).first;
++        std::stable_partition(order.begin(), order.end(),
++                              [&](std::int32_t i) { return i != from; });
++    }
+     if (own.mapped_tokens() > std::max(tokens, own.initial_tokens())) order.push_back(slot);
+     const std::size_t margin = admission_margin_bytes();
+     std::size_t total_b      = 0;
+@@ -2191,7 +2305,8 @@ bool Engine::Impl::vram_gate(ActiveRequest& ar,
+     const std::int32_t need = std::min(
+         ar.capacity, ar.phase == ActiveRequest::Phase::Prefill
+                          ? ar.n + model::kStepMaxTokens
+-                         : static_cast<std::int32_t>(sc.seq.size()) + kTurnLookahead);
++                         : static_cast<std::int32_t>(sc.seq.size()) + kTurnLookahead +
++                               (active.size() == 1 ? wide_policy_.max_width() : 0));
+     // A decode turn's positions are mapped here, where a mapping failure fails only this
+     // request; inside a batched verify step it would fail every member.
+     const auto map_turn = [&] {
+@@ -2445,7 +2560,61 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
+     return false;
+ }
+ 
+-bool Engine::Impl::step_decode(ActiveRequest& ar) {
++bool Engine::Impl::step_wide_copy(ActiveRequest& ar, int room) {
++    auto& sc = slot_ctx_[static_cast<std::size_t>(ar.slot)];
++    ar.copy.advance(sc.seq);
++    if (!ar.copy.active()) {
++        TokenId next = 0;
++        lookup_.propose(sc.seq, std::span<TokenId>(&next, 1));
++        ar.copy.acquire(sc.seq, lookup_.context_source());
++    }
++    if (!ar.copy.active()) return false;
++    std::array<TokenId, engine::WideCopyPolicy::kMaxWidth - 1> text;
++    const std::size_t most  = std::min<std::size_t>(
++        {text.size(), std::size_t(std::max(0, room)), std::size_t(wide_policy_.max_width() - 1)});
++    const std::size_t known = ar.copy.propose(sc.seq, std::span<TokenId>(text.data(), most),
++                                              dims::kEosToken);
++    const int k = wide_policy_.choose(ar.copy.run(), known,
++                                      controller_->step_latency(engine::SpeculationController::kMaxWidth));
++    if (k <= 0) return false;
++
++    ar.record_timed(*controller_);
++    const model::WideStepResult r =
++        runner_->wide_step(ar.anchor, std::span<const std::int32_t>(text.data(), std::size_t(k)));
++    const double seconds = r.pass_seconds + r.replay_seconds;
++    wide_policy_.record(1 + k, r.pass_seconds, r.replayed, r.replay_seconds);
++    ++ar.wide_steps;
++    ar.wide_misses += r.replayed > 0;
++    ar.wide_tokens += static_cast<std::uint32_t>(r.licensed.size());
++    ar.wide_seconds += seconds;
++    ++local_.decode_steps;
++    local_.committed_decode_tokens += r.licensed.size();
++    local_.decode_seconds += seconds;
++    ++local_.lookup_rounds;
++    local_.lookup_drafted_tokens += std::uint64_t(k);
++    local_.lookup_accepted_tokens += std::uint64_t(r.accepted);
++    auto& spec = ar.result.speculative;
++    ++spec.rounds;
++    ++spec.lookup_rounds;
++    spec.lookup_drafted += std::uint64_t(k);
++    spec.lookup_accepted += std::uint64_t(r.accepted);
++    spec.drafted_tokens += std::uint64_t(k);
++    spec.accepted_tokens += std::uint64_t(r.accepted);
++    for (int i = 0; i < std::min(r.accepted, kMaxPositionStats); ++i) {
++        ++spec.accepted_per_position[std::size_t(i)];
++    }
++
++    if (const auto o = ar.unused.commit(r.licensed)) controller_->record_unused_outcome(*o);
++    sc.seq.insert(sc.seq.end(), r.licensed.begin(), r.licensed.end());
++    ar.anchor        = r.licensed.back();
++    ar.mtp_available = 0;
++    ar.undrafted_pos = rt_->position();
++    ar.decision      = ar.feed(r.licensed);
++    if (local_.decode_steps % 32 == 0) publish_stats();
++    return true;
++}
++
++bool Engine::Impl::step_decode(ActiveRequest& ar, bool other_active) {
+     auto& sc           = slot_ctx_[static_cast<std::size_t>(ar.slot)];
+     // One controller for every slot, as in process(): its latency model and acceptance rates
+     // carry over between requests, and a time-sliced step runs alone on the GPU.
+@@ -2478,6 +2647,7 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
+         ar.push_timing();
+         ar.anchor        = control.back();
+         ar.mtp_available = 0;
++        ar.unused.clear();
+         if (ar.decision.finished()) {
+             finish_active(ar);
+             return true;
+@@ -2506,6 +2676,27 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
+         0, std::min({kMaxLookupDrafts, static_cast<int>(model_remaining) - 1,
+                      ar.capacity - pos - 1}));
+ 
++    if (ar.wide_allowed && ar.lookup_enabled && !other_active &&
++        step_wide_copy(ar, static_cast<int>(std::min<std::int64_t>(
++                               std::int64_t(model_remaining) - 1, ar.capacity - pos - 1)))) {
++        if (ar.decision.finished()) {
++            finish_active(ar);
++            return true;
++        }
++        return false;
++    }
++    if (ar.undrafted_pos == pos && ar.mtp_available == 0 && runner_->dflash()) {
++        // Back to ordinary rounds: the drafts the long copy steps left out.
++        const model::StepResult d = runner_->redraft(ar.anchor);
++        std::copy(std::begin(d.mtp_drafts), std::end(d.mtp_drafts), ar.mtp_drafts.begin());
++        std::copy(std::begin(d.mtp_conf), std::end(d.mtp_conf), ar.mtp_conf.begin());
++        std::copy(std::begin(d.mtp_conf_expected), std::end(d.mtp_conf_expected),
++                  ar.mtp_conf_expected.begin());
++        ar.mtp_available = d.mtp_count;
++        local_.decode_seconds += d.seconds;
++    }
++    ar.undrafted_pos = -1;
++
+     std::array<TokenId, kMaxLookupDrafts> look{};
+     int look_n   = 0;
+     float look_p = 0.0F;
+@@ -2526,6 +2717,9 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
+         drafts = std::span<const std::int32_t>(look.data(), std::size_t(choice.k));
+     }
+ 
++    if (choice.source != engine::SpecSource::Mtp && runner_->dflash())
++        ar.unused.begin(std::span<const std::int32_t>(
++            ar.mtp_drafts.data(), std::size_t(std::min(ar.mtp_available, kmax))));
+     const model::StepResult r =
+         runner_->step(ar.anchor, drafts, choice.source == engine::SpecSource::Mtp);
+     const int width = 1 + choice.k;
+@@ -2566,6 +2760,7 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
+     }
+ 
+     const auto licensed = r.tokens();
++    if (const auto o = ar.unused.commit(licensed)) ctrl.record_unused_outcome(*o);
+     sc.seq.insert(sc.seq.end(), licensed.begin(), licensed.end());
+     ar.anchor = licensed.back();
+     std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), ar.mtp_drafts.begin());
+@@ -2665,6 +2860,7 @@ void Engine::Impl::step_decode_batch_plain(std::span<ActiveRequest* const> membe
+             }
+             ++ar.result.speculative.rounds;
+             ++ar.result.speculative.plain_steps;
++            if (const auto o = ar.unused.commit(committed)) controller_->record_unused_outcome(*o);
+             sc.seq.push_back(tok);
+             ar.anchor        = tok;
+             // A plain step drafts nothing, so a request that continues alone after it (say the
+@@ -2870,6 +3066,10 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
+                 ++ar.result.speculative.accepted_per_position[std::size_t(i)];
+             }
+ 
++            if (pl.choice.source != engine::SpecSource::Mtp && runner_->dflash())
++                ar.unused.begin(std::span<const std::int32_t>(
++                    ar.mtp_drafts.data(), std::size_t(std::min(ar.mtp_available, pl.kmax))));
++            if (const auto o = ar.unused.commit(licensed)) ctrl.record_unused_outcome(*o);
+             sc.seq.insert(sc.seq.end(), licensed.begin(), licensed.end());
+             ar.anchor = licensed.back();
+             std::copy(std::begin(res.mtp_drafts), std::end(res.mtp_drafts), ar.mtp_drafts.begin());
+@@ -2924,6 +3124,10 @@ void Engine::Impl::finish_active(ActiveRequest& ar) {
+     auto& sc         = slot_ctx_[static_cast<std::size_t>(ar.slot)];
+     RequestState& rq = *ar.rq;
+     ar.record_timed(*controller_);
++    if (ar.wide_steps > 0) {
++        spdlog::info("long copy steps: {} ({} with a wrong draft), {} tokens in {:.3f}s",
++                     ar.wide_steps, ar.wide_misses, ar.wide_tokens, ar.wide_seconds);
++    }
+     const auto t_end                          = Clock::now();
+     ar.result.timings.decode_seconds          = seconds_between(ar.t_decode, t_end);
+     ar.result.timings.generation_wall_seconds = seconds_between(ar.t_first, t_end);
+@@ -3152,7 +3356,7 @@ void Engine::Impl::run_concurrent() {
+                                             (t1 - t0) * ((1.0 - prefill_share) / prefill_share));
+                 }  // else: this round's GPU time goes to the decoders (or the other prefill)
+             } else {
+-                retired = step_decode(ar);
++                retired = step_decode(ar, other_act);
+             }
+         } catch (...) {
+             fail_active(ar, std::current_exception());
+diff --git a/src/engine/session.cpp b/src/engine/session.cpp
+index a1a209c..8aa037b 100644
+--- a/src/engine/session.cpp
++++ b/src/engine/session.cpp
+@@ -10,6 +10,7 @@
+ #include <cstring>
+ #include <exception>
+ #include <fstream>
++#include <numeric>
+ #include <string>
+ 
+ namespace qwengine::engine {
+@@ -94,8 +95,8 @@ std::string disk_filename(std::uint64_t fp, std::uint64_t prefix_hash, std::int3
+ 
+ } // namespace
+ 
+-SessionStore::SessionStore(std::uint32_t slots, bool mtp_layer)
+-    : slots_(slots), mtp_layer_(mtp_layer) {
++SessionStore::SessionStore(std::uint32_t slots, bool mtp_layer, std::uint32_t spread_tail)
++    : slots_(slots), mtp_layer_(mtp_layer), spread_tail_(spread_tail) {
+     branch_budget_bytes_ = slots_ > 0 ? kDefaultBranchBudgetBytes : 0;
+     if (const char* env = std::getenv("QWENGINE_BRANCH_CACHE_MB")) {
+         const long mb        = std::atol(env);
+@@ -192,6 +193,71 @@ std::optional<std::size_t> select_snapshot(std::span<const std::int32_t> positio
+     return best;
+ }
+ 
++namespace {
++// 2048, 4096, 8192 and 16384: a new chat that shares only a system prompt can start from one of
++// these, so it reuses at least half of a shared beginning of 2048 to 32768 tokens.
++bool is_opening_snapshot(std::int32_t position) noexcept {
++    for (std::int32_t p = kSnapshotInterval; p <= 8 * kSnapshotInterval; p *= 2) {
++        if (position == p) return true;
++    }
++    return false;
++}
++} // namespace
++
++std::size_t pick_snapshot_victim(std::span<const std::int32_t> positions,
++                                 std::span<const std::uint64_t> last_use,
++                                 std::uint32_t spread_tail) {
++    if (spread_tail == 0 || positions.size() <= spread_tail) {
++        return static_cast<std::size_t>(std::min_element(last_use.begin(), last_use.end()) -
++                                        last_use.begin());
++    }
++    std::vector<std::size_t> order(positions.size());
++    std::iota(order.begin(), order.end(), std::size_t{0});
++    std::sort(order.begin(), order.end(),
++              [&](std::size_t a, std::size_t b) { return positions[a] < positions[b]; });
++    // The first pass leaves the opening snapshots alone; the second only runs when all are.
++    for (const bool keep_opening : {true, false}) {
++        std::optional<std::size_t> victim;
++        std::int32_t best_gap = 0;
++        for (std::size_t k = 0; k < order.size() - spread_tail; ++k) {
++            if (keep_opening && is_opening_snapshot(positions[order[k]])) continue;
++            const std::int32_t below = k == 0 ? 0 : positions[order[k - 1]];
++            const std::int32_t gap   = positions[order[k + 1]] - below;
++            if (!victim || gap < best_gap) {
++                best_gap = gap;
++                victim   = order[k];
++            }
++        }
++        if (victim) return *victim;
++    }
++    return order[0];
++}
++
++SlotPick pick_slot(std::span<const SlotView> slots, std::int32_t keep_tokens) noexcept {
++    const auto count     = static_cast<std::int32_t>(slots.size());
++    std::int32_t deepest = -1, empty = -1, oldest = -1, oldest_short = -1;
++    const auto older = [&](const SlotView& s, std::int32_t than) {
++        return than < 0 || s.last_use < slots[static_cast<std::size_t>(than)].last_use;
++    };
++    for (std::int32_t i = 0; i < count; ++i) {
++        const SlotView& s = slots[static_cast<std::size_t>(i)];
++        if (s.busy) continue;
++        if (s.reuse > (deepest < 0 ? 0 : slots[static_cast<std::size_t>(deepest)].reuse)) {
++            deepest = i;
++        }
++        if (s.empty && empty < 0) empty = i;
++        if (older(s, oldest)) oldest = i;
++        if (s.newest < keep_tokens / 4 && older(s, oldest_short)) oldest_short = i;
++    }
++    const std::int32_t other = empty >= 0 ? empty : oldest_short >= 0 ? oldest_short : oldest;
++    if (deepest < 0) return {other, -1};
++    const SlotView& d = slots[static_cast<std::size_t>(deepest)];
++    if (keep_tokens > 0 && d.newest - d.reuse >= keep_tokens && other != deepest) {
++        return {other, deepest};
++    }
++    return {deepest, -1};
++}
++
+ std::int32_t SessionStore::preview_live_reuse(std::size_t lcp, std::size_t prompt_len) const {
+     std::vector<std::int32_t> positions;
+     positions.reserve(entries_.size());
+@@ -389,6 +455,52 @@ std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t
+     return pos;
+ }
+ 
++SessionStore::Entry& SessionStore::victim() {
++    std::vector<std::int32_t> positions;
++    std::vector<std::uint64_t> last_use;
++    positions.reserve(entries_.size());
++    last_use.reserve(entries_.size());
++    for (const Entry& e : entries_) {
++        positions.push_back(e.position);
++        last_use.push_back(e.last_use);
++    }
++    return entries_[pick_snapshot_victim(positions, last_use, spread_tail_)];
++}
++
++std::int32_t SessionStore::first_snapshot_position(std::int32_t n) const noexcept {
++    if (slots_ == 0) return n;
++    if (spread()) return 0;
++    return std::max<std::int32_t>(0, n - static_cast<std::int32_t>(slots_) * kSnapshotInterval);
++}
++
++bool SessionStore::copy_snapshot_to(SessionStore& to, std::int32_t position) {
++    sync_async();
++    to.clear();
++    if (to.slots_ == 0) return false;
++    const auto from = std::find_if(entries_.begin(), entries_.end(),
++                                   [&](const Entry& e) { return e.position == position; });
++    if (from == entries_.end()) return false;
++    std::unique_ptr<PinnedHostBuffer> buffer;
++    if (!to.free_.empty()) {
++        buffer = std::move(to.free_.back());
++        to.free_.pop_back();
++    } else {
++        try {
++            buffer = std::make_unique<PinnedHostBuffer>(from->buffer->size());
++        } catch (const std::exception& error) {
++            spdlog::warn("session snapshot buffer allocation failed: {}", error.what());
++            return false;
++        }
++    }
++    std::memcpy(buffer->data(), from->buffer->data(), from->buffer->size());
++    to.entries_.push_back(Entry{.position   = from->position,
++                                .rope_delta = from->rope_delta,
++                                .history    = from->history,
++                                .last_use   = ++to.clock_,
++                                .buffer     = std::move(buffer)});
++    return true;
++}
++
+ bool SessionStore::take(model::ModelRuntime& rt) {
+     sync_async();
+     if (slots_ == 0) return false;
+@@ -415,10 +527,7 @@ bool SessionStore::take(model::ModelRuntime& rt) {
+             entries_.push_back(Entry{.buffer = std::move(buffer)});
+             target = &entries_.back();
+         } else {
+-            target = &*std::min_element(entries_.begin(), entries_.end(),
+-                                        [](const Entry& a, const Entry& b) {
+-                                            return a.last_use < b.last_use;
+-                                        });
++            target = &victim();
+         }
+     }
+     rt.snapshot_to(target->buffer->data());
+@@ -455,10 +564,7 @@ bool SessionStore::take_async(model::ModelRuntime& rt) {
+             entries_.push_back(Entry{.buffer = std::move(buffer)});
+             target = &entries_.back();
+         } else {
+-            target = &*std::min_element(entries_.begin(), entries_.end(),
+-                                        [](const Entry& a, const Entry& b) {
+-                                            return a.last_use < b.last_use;
+-                                        });
++            target = &victim();
+         }
+     }
+     if (async_ready_ == nullptr) {
+@@ -502,10 +608,7 @@ bool SessionStore::take_staged_async(model::ModelRuntime& rt) {
+             entries_.push_back(Entry{.buffer = std::move(buffer)});
+             target = &entries_.back();
+         } else {
+-            target = &*std::min_element(entries_.begin(), entries_.end(),
+-                                        [](const Entry& a, const Entry& b) {
+-                                            return a.last_use < b.last_use;
+-                                        });
++            target = &victim();
+         }
+     }
+     if (async_ready_ == nullptr) {
+diff --git a/src/engine/session.h b/src/engine/session.h
+index ac4705d..9f126b6 100644
+--- a/src/engine/session.h
++++ b/src/engine/session.h
+@@ -68,10 +68,45 @@ struct VisionSpan {
+                                                          std::size_t lcp, std::size_t prompt_len,
+                                                          bool mtp_layer);
+ 
++// Index of the snapshot to replace when every one is in use (`positions` and `last_use` are
++// parallel and not empty). spread_tail == 0: the least recently used. Otherwise the `spread_tail`
++// deepest snapshots stay and, among the rest, the one whose removal leaves the smallest gap goes,
++// so a prompt edited far from its end still finds a snapshot close below the edit.
++// The snapshots at 2048, 4096, 8192 and 16384 go only when no other can: they serve new chats that
++// share a system prompt.
++[[nodiscard]] std::size_t pick_snapshot_victim(std::span<const std::int32_t> positions,
++                                               std::span<const std::uint64_t> last_use,
++                                               std::uint32_t spread_tail);
++
++// One sequence slot as pick_slot sees it for a new prompt.
++struct SlotView {
++    bool busy              = false;
++    bool empty             = true;
++    std::int32_t reuse     = 0;  // position the slot's snapshots let the prompt reuse
++    std::int32_t newest    = 0;  // the slot's deepest snapshot
++    std::uint64_t last_use = 0;
++};
++
++struct SlotPick {
++    std::int32_t slot      = -1;  // -1: every slot is busy
++    std::int32_t copy_from = -1;  // slot whose shared prefix is to be copied into `slot`
++};
++
++// Idle slot for a new prompt: deepest reuse -> empty -> least recently used. With keep_tokens > 0,
++// a slot that would lose at least that many tokens past the reused position is left alone when
++// another slot is empty or was used less recently: the prompt goes there with the shared prefix
++// copied. So a new chat that shares only a system prompt does not cost a long one its cache.
++// Slots that hold less than keep_tokens / 4 are given up before longer ones, so a run of short
++// one-off prompts takes turns in one slot instead of pushing every chat out.
++[[nodiscard]] SlotPick pick_slot(std::span<const SlotView> slots,
++                                 std::int32_t keep_tokens) noexcept;
++
+ class SessionStore {
+ public:
+     // `mtp_layer`: the runtime runs an MTP layer (MTP or DMTP drafting); see the reuse rule.
+-    explicit SessionStore(std::uint32_t slots, bool mtp_layer = false);
++    // `spread_tail`: see pick_snapshot_victim.
++    explicit SessionStore(std::uint32_t slots, bool mtp_layer = false,
++                          std::uint32_t spread_tail = 0);
+     ~SessionStore();
+     SessionStore(const SessionStore&)            = delete;
+     SessionStore& operator=(const SessionStore&) = delete;
+@@ -244,6 +279,16 @@ public:
+     void drop_above(std::int32_t position);
+     void clear() { drop_above(0); }
+ 
++    // Makes a copy of the snapshot at `position` the only one of `to`. Returns false, leaving `to`
++    // empty, when there is none or no pinned buffer could be allocated.
++    bool copy_snapshot_to(SessionStore& to, std::int32_t position);
++
++    // Snapshots are spread over the whole prompt, not only its last `slots()` boundaries.
++    [[nodiscard]] bool spread() const noexcept { return spread_tail_ > 0; }
++    // First prefill position of an `n`-token prompt worth a snapshot: earlier ones would all be
++    // replaced before the prefill ends (never so with spread snapshots).
++    [[nodiscard]] std::int32_t first_snapshot_position(std::int32_t n) const noexcept;
++
+     [[nodiscard]] std::uint32_t slots() const noexcept { return slots_; }
+     [[nodiscard]] std::uint32_t occupied() const noexcept {
+         return static_cast<std::uint32_t>(entries_.size());
+@@ -254,8 +299,11 @@ public:
+     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
+ 
+ private:
++    [[nodiscard]] Entry& victim();
++
+     std::uint32_t slots_;
+     bool mtp_layer_;
++    std::uint32_t spread_tail_;
+     std::uint64_t clock_          = 0;
+     std::uint64_t next_branch_id_ = 1;
+     std::size_t branch_budget_bytes_ = 0;
+diff --git a/src/engine/speculation.cmake b/src/engine/speculation.cmake
+index 5d47474..2293a13 100644
+--- a/src/engine/speculation.cmake
++++ b/src/engine/speculation.cmake
+@@ -1,5 +1,7 @@
+ # qwengine_speculation: cost-model speculation controller (pure host logic).
+ # Included by src/engine/CMakeLists.txt.
+-add_library(qwengine_speculation STATIC ${CMAKE_CURRENT_LIST_DIR}/speculation.cpp)
++add_library(qwengine_speculation STATIC
++  ${CMAKE_CURRENT_LIST_DIR}/speculation.cpp
++  ${CMAKE_CURRENT_LIST_DIR}/wide_copy.cpp)
+ qwengine_internal_includes(qwengine_speculation)
+ target_include_directories(qwengine_speculation PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+diff --git a/src/engine/speculation.cpp b/src/engine/speculation.cpp
+index 9d7fe46..b6881f1 100644
+--- a/src/engine/speculation.cpp
++++ b/src/engine/speculation.cpp
+@@ -43,6 +43,25 @@ const char* to_string(SpecSource s) {
+   return "?";
+ }
+ 
++void UnusedDraft::begin(std::span<const std::int32_t> drafts) {
++  if (offered_ > 0 || drafts.empty()) return;
++  offered_ = int(std::min(drafts.size(), drafts_.size()));
++  matched_ = 0;
++  std::copy_n(drafts.begin(), offered_, drafts_.begin());
++}
++
++std::optional<UnusedDraft::Outcome> UnusedDraft::commit(std::span<const std::int32_t> tokens) {
++  for (const std::int32_t token : tokens) {
++    if (offered_ == 0) break;
++    const bool hit = drafts_[size_t(matched_)] == token;
++    if (hit && ++matched_ < offered_) continue;
++    const Outcome o{offered_, matched_};
++    clear();
++    return o;
++  }
++  return std::nullopt;
++}
++
+ SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup)
+     : mode_(mode),
+       max_mtp_(std::clamp(max_mtp, 0, kMaxModelDrafts)),
+@@ -291,15 +310,19 @@ void SpeculationController::age_mtp(int offered) {
+ // A round that offered `offered` drafts and accepted the first `accepted` observes position i
+ // (1-based) only if 1..i-1 were accepted: positions 1..min(offered, accepted + 1), 1 if accepted
+ // and 0 for the first rejection.
+-void SpeculationController::record_mtp_outcome(int offered, int accepted) {
+-  if (offered <= 0) return;
+-  accepted = std::clamp(accepted, 0, offered);
++void SpeculationController::observe_mtp(int offered, int accepted) {
+   const int observed = std::min({offered, accepted + 1, max_mtp_});
+   for (int i = 0; i < observed; ++i) {
+     double& w = mtp_weight_[size_t(i)];
+     w = std::min(kMaxWeight, w + 1.0);
+     mtp_accept_[size_t(i)] += ((i < accepted ? 1.0 : 0.0) - mtp_accept_[size_t(i)]) / w;
+   }
++}
++
++void SpeculationController::record_mtp_outcome(int offered, int accepted) {
++  if (offered <= 0) return;
++  accepted = std::clamp(accepted, 0, offered);
++  observe_mtp(offered, accepted);
+   age_mtp(offered);
+   auto& s = stats_[size_t(SpecSource::Mtp)];
+   ++s.rounds;
+diff --git a/src/engine/speculation.h b/src/engine/speculation.h
+index eb8cdd1..9929f62 100644
+--- a/src/engine/speculation.h
++++ b/src/engine/speculation.h
+@@ -87,6 +87,27 @@ struct SpecSourceStats {
+   }
+ };
+ 
++// The drafter keeps drafting while decide() leaves its drafts unused. Comparing such an unused
++// draft with the tokens the model then writes gives the outcome a verify round would have had,
++// at no GPU cost. Without it the acceptance estimates stay frozen while the drafter is off and
++// carry over to later requests, so a drafter that one text turned off can stay off for the next.
++// One per request. Sampled text counts a draft only if the sampled token equals it, which is at
++// most the acceptance of a verify round, so there the estimate errs towards staying off.
++class UnusedDraft {
++ public:
++  struct Outcome { int offered = 0, accepted = 0; };
++  // Starts on a round that left `drafts` unused, unless an earlier one is still being compared.
++  void begin(std::span<const std::int32_t> drafts);
++  // The tokens committed by a round. Returns the outcome once it is known.
++  std::optional<Outcome> commit(std::span<const std::int32_t> tokens);
++  void clear() { offered_ = matched_ = 0; }
++
++ private:
++  std::array<std::int32_t, 7> drafts_{};
++  int offered_ = 0;  // 0: none pending
++  int matched_ = 0;
++};
++
+ class SpeculationController {
+  public:
+   static constexpr int kMaxWidth = 8;
+@@ -145,6 +166,8 @@ class SpeculationController {
+   void record_step(int T, double seconds, double cpu_seconds);
+   // Outcome of a round that verified `offered` drafts of which the first `accepted` matched.
+   void record_mtp_outcome(int offered, int accepted);
++  // The same estimate from drafts that were not verified (UnusedDraft); not counted as a round.
++  void record_unused_outcome(UnusedDraft::Outcome o) { observe_mtp(o.offered, o.accepted); }
+   void record_lookup_outcome(int window, int offered, int accepted);
+   // A plain decode round (k = 0) committed one token.
+   void record_plain_round();
+@@ -179,6 +202,7 @@ class SpeculationController {
+                                     std::span<const float> mtp_conf_expected);
+   // MTP positions past `offered` were not offered this round: their weights decay.
+   void age_mtp(int offered);
++  void observe_mtp(int offered, int accepted);
+ 
+   SpeculationMode mode_;
+   int max_mtp_;
+diff --git a/src/engine/wide_copy.cpp b/src/engine/wide_copy.cpp
+new file mode 100644
+index 0000000..59c86c1
+--- /dev/null
++++ b/src/engine/wide_copy.cpp
+@@ -0,0 +1,123 @@
++#include "engine/wide_copy.h"
++
++#include <algorithm>
++#include <cmath>
++
++namespace qwengine::engine {
++
++std::size_t CopyTracker::match_back(std::span<const std::int32_t> seq, std::size_t source) {
++  std::size_t n = 0;
++  while (n < source && n < kMaxRun && seq[source - 1 - n] == seq[seq.size() - 1 - n]) ++n;
++  return n;
++}
++
++void CopyTracker::resync(std::span<const std::int32_t> seq) {
++  if (broke_ == 0) return;
++  // The candidate nearest to the break wins; sources end before the sequence's last token.
++  const std::size_t lo = broke_ > kResyncBack ? broke_ - kResyncBack : 1;
++  const std::size_t hi = std::min(broke_ + kResyncAhead, seq.size() - 1);
++  std::size_t best = 0, best_run = 0, best_distance = 0;
++  for (std::size_t s = lo; s <= hi; ++s) {
++    if (seq[s - 1] != seq.back()) continue;
++    const std::size_t match = match_back(seq, s);
++    if (match < kResyncMatch) continue;
++    const std::size_t distance = s > broke_ ? s - broke_ : broke_ - s;
++    if (best == 0 || distance < best_distance) {
++      best = s;
++      best_run = match;
++      best_distance = distance;
++    }
++  }
++  source_ = best;
++  run_ = best_run;
++}
++
++void CopyTracker::advance(std::span<const std::int32_t> seq) {
++  if (seq.size() < seen_) reset();
++  if (seq.empty()) return;
++  if (source_ != 0) {
++    while (seen_ < seq.size() && source_ < seen_ && seq[source_] == seq[seen_]) {
++      ++source_;
++      ++seen_;
++      run_ = std::min(run_ + 1, kMaxRun);
++    }
++    if (seen_ < seq.size()) {
++      broke_ = source_;
++      source_ = 0;
++      run_ = 0;
++    }
++  }
++  seen_ = seq.size();
++}
++
++void CopyTracker::acquire(std::span<const std::int32_t> seq, std::size_t hint) {
++  if (source_ != 0 || seq.empty() || seen_ != seq.size()) return;
++  resync(seq);
++  if (run_ >= kSureMatch) return;
++  if (hint > 0 && hint < seq.size()) {
++    const std::size_t match = match_back(seq, hint);
++    if (match >= kMinMatch && match > run_) {
++      source_ = hint;
++      run_ = match;
++    }
++  }
++}
++
++std::size_t CopyTracker::propose(std::span<const std::int32_t> seq, std::span<std::int32_t> out,
++                                 std::int32_t stop_id) const {
++  if (source_ == 0 || seen_ != seq.size()) return 0;
++  std::size_t n = 0;
++  while (n < out.size() && source_ + n < seq.size() && seq[source_ + n] < stop_id) {
++    out[n] = seq[source_ + n];
++    ++n;
++  }
++  return n;
++}
++
++WideCopyPolicy::WideCopyPolicy(int max_width)
++    : max_width_(max_width <= 0 ? 0 : std::clamp(max_width, kMinWidth, kMaxWidth)) {}
++
++int WideCopyPolicy::choose(std::size_t run, std::size_t available, double narrow_seconds) const {
++  if (!enabled() || run == 0 || int(std::min<std::size_t>(available, kMaxWidth)) + 1 < kMinWidth ||
++      !(narrow_seconds > 0.0)) {
++    return 0;
++  }
++  const double r = double(run);
++  // Committed tokens of a round with k drafts, and the chance that all of them are right.
++  const auto tokens = [&](int k) {
++    double sum = 1.0;
++    for (int i = 1; i <= k; ++i) sum += r / (r + i);
++    return sum;
++  };
++  const auto all_right = [&](int k) { return r / (r + k); };
++  double best = tokens(7) / narrow_seconds;
++  int choice = 0;
++  const int widest = std::min(max_width_, int(std::min<std::size_t>(available, kMaxWidth)) + 1);
++  const auto consider = [&](int width) {
++    const int k = width - 1;
++    const double committed = tokens(k);
++    const double miss = 1.0 - all_right(k);
++    const double seconds = pass_seconds(width) +
++                           miss * (replay_seconds(int(committed)) + kDraftSeconds);
++    if (committed / seconds > best) {
++      best = committed / seconds;
++      choice = k;
++    }
++  };
++  for (int width = 32; width < widest; width += 32) consider(width);
++  consider(widest);
++  return choice;
++}
++
++void WideCopyPolicy::record(int width, double pass_seconds, int replayed, double replay_seconds) {
++  // One stall (another process on the GPU, a page fault) must not switch wide steps off for good:
++  // a sample counts at most three times the current estimate.
++  const auto update = [](double& estimate, double sample) {
++    if (!std::isfinite(sample) || sample <= 0.0) return;
++    estimate += kAlpha * (std::min(sample, 3.0 * estimate) - estimate);
++  };
++  update(pass_, pass_seconds - kTokenSeconds * width);
++  if (replayed > 0) update(replay_, replay_seconds - kTokenSeconds * replayed);
++}
++
++}  // namespace qwengine::engine
+diff --git a/src/engine/wide_copy.h b/src/engine/wide_copy.h
+new file mode 100644
+index 0000000..e0f4e39
+--- /dev/null
++++ b/src/engine/wide_copy.h
+@@ -0,0 +1,98 @@
++#pragma once
++
++// Long copy steps (pure host logic). When a reply repeats a long stretch of its context (a file
++// written back with a small edit), the ordinary lookup round still verifies at most 7 drafts. A
++// wide step reads up to `max_width` tokens at once through the prefill kernels instead and checks
++// them all; when a draft is wrong the recurrent state is put back and the accepted part is read
++// again (ModelRuntime::wide_*), so a miss costs a second, shorter pass.
++//
++// CopyTracker follows where in the sequence the reply is copying from. It stays on that place
++// instead of asking for the most recent occurrence of the last tokens every round, which jumps
++// between look-alike blocks, and looks around it first when the copy resumes after an edit.
++//
++// WideCopyPolicy decides when a wide step is worth it. Copy lengths are heavy-tailed: having
++// copied `run` tokens in a row, the copy goes on for i more with probability run / (run + i).
++// Expected tokens over expected time (including the second pass after a miss) is compared with an
++// ordinary 8-token lookup step. The two pass times are learned from the measured steps.
++//
++// The idea of verifying long copies at once on a 5090, with a locked source position, is from
++// siloar/sglang-rtx5090-opt (Apache-2.0); no code from it is used.
++
++#include <cstddef>
++#include <cstdint>
++#include <span>
++
++namespace qwengine::engine {
++
++class CopyTracker {
++ public:
++  static constexpr std::size_t kMinMatch = 8;       // tokens that must match to take up a source
++  static constexpr std::size_t kResyncMatch = 4;    // the same, close to where the last copy broke
++  static constexpr std::size_t kSureMatch = 16;     // a match this long near the break is taken
++  static constexpr std::size_t kMaxRun = 4096;      // run lengths stop counting here
++  static constexpr std::size_t kResyncBack = 64;    // resync window around the break
++  static constexpr std::size_t kResyncAhead = 512;
++
++  void reset() { *this = CopyTracker{}; }
++
++  // Brings the tracker up to date with `seq` (the whole sequence, append-only between calls;
++  // a shorter one starts over). Afterwards active() says whether the copy went on.
++  void advance(std::span<const std::int32_t> seq);
++  // When it did not: looks for the place the sequence's last tokens are copied from, near the
++  // last break or at `hint`, a source position from PromptLookup (the token after an earlier
++  // occurrence of those tokens; 0 = none). The longer match wins, up to kSureMatch.
++  void acquire(std::span<const std::int32_t> seq, std::size_t hint);
++
++  [[nodiscard]] bool active() const noexcept { return source_ != 0; }
++  // Position of the token the copy expects next, and tokens copied in a row up to now.
++  [[nodiscard]] std::size_t source() const noexcept { return source_; }
++  [[nodiscard]] std::size_t run() const noexcept { return run_; }
++
++  // The next tokens of the copied text, up to out.size(), stopping before the end of the known
++  // sequence and before the first token >= `stop_id` (control tokens: never copied wide).
++  std::size_t propose(std::span<const std::int32_t> seq, std::span<std::int32_t> out,
++                      std::int32_t stop_id) const;
++
++ private:
++  static std::size_t match_back(std::span<const std::int32_t> seq, std::size_t source);
++  void resync(std::span<const std::int32_t> seq);
++
++  std::size_t seen_ = 0;    // tokens of the sequence already followed
++  std::size_t source_ = 0;  // 0 = not copying
++  std::size_t run_ = 0;
++  std::size_t broke_ = 0;   // where the last copy stopped matching (0 = none)
++};
++
++class WideCopyPolicy {
++ public:
++  static constexpr int kMaxWidth = 128;  // anchor + drafts
++  static constexpr int kMinWidth = 24;   // shorter copies stay with the 8-token step
++  static constexpr double kAlpha = 0.2;
++  // Before any measurement (RTX 5090): guesses, replaced by the measured steps.
++  static constexpr double kPassSeconds = 0.010;       // a wide pass, all but the per-token part
++  static constexpr double kTokenSeconds = 0.00003;    // per token of a pass
++  static constexpr double kReplaySeconds = 0.008;     // the second pass after a miss, likewise
++  static constexpr double kDraftSeconds = 0.0012;     // redrafting when leaving wide steps
++
++  // max_width: 0 turns wide steps off; otherwise clamped to [kMinWidth, kMaxWidth].
++  explicit WideCopyPolicy(int max_width = 0);
++  [[nodiscard]] int max_width() const noexcept { return max_width_; }
++  [[nodiscard]] bool enabled() const noexcept { return max_width_ > 0; }
++
++  // Drafts to verify in one wide step after `run` copied tokens with `available` more to copy, or
++  // 0 for an ordinary round. `narrow_seconds`: latency of the ordinary 8-token step.
++  [[nodiscard]] int choose(std::size_t run, std::size_t available, double narrow_seconds) const;
++
++  // A measured step: width tokens verified; replayed = 0, or the tokens read again after a miss.
++  void record(int width, double pass_seconds, int replayed, double replay_seconds);
++
++  [[nodiscard]] double pass_seconds(int width) const { return pass_ + kTokenSeconds * width; }
++  [[nodiscard]] double replay_seconds(int tokens) const { return replay_ + kTokenSeconds * tokens; }
++
++ private:
++  int max_width_ = 0;
++  double pass_ = kPassSeconds;
++  double replay_ = kReplaySeconds;
++};
++
++}  // namespace qwengine::engine
+diff --git a/src/kernels/head/head.h b/src/kernels/head/head.h
+index d7b0030..fc90bcb 100644
+--- a/src/kernels/head/head.h
++++ b/src/kernels/head/head.h
+@@ -121,6 +121,19 @@ void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_do
+                    std::int32_t overlay_len, std::int32_t* out, DraftDistribution* dist,
+                    void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+ 
++// Longest draft overlay penalize_rows() takes.
++inline constexpr std::int32_t kPenaltyMaxDrafts = 127;
++
++/**
++ * Applies the config's presence and frequency penalties to FP32 [rows][248320] logits in place, as
++ * sample() would for each row with the tokens before it already counted: row r follows the first
++ * first_row + r entries of `drafts` (device I32), which are not in token_counts yet. The adjusted
++ * value of a logit is the one sample() computes. Does nothing without penalties; token_counts are
++ * read only. first_row + rows - 1 <= kPenaltyMaxDrafts.
++ */
++void penalize_rows(float* logits, std::int32_t rows, std::int32_t first_row,
++                   const std::int32_t* drafts, const SamplingConfig* config, cudaStream_t stream);
++
+ // token_counts[token_ids[i]] += 1 for i < count (device arrays).
+ void increment_token_counts(const std::int32_t* token_ids, std::int32_t count,
+                             std::int32_t* token_counts, cudaStream_t stream);
+diff --git a/src/kernels/head/sampling.cu b/src/kernels/head/sampling.cu
+index db0f759..51b2d9c 100644
+--- a/src/kernels/head/sampling.cu
++++ b/src/kernels/head/sampling.cu
+@@ -183,6 +183,36 @@ __global__ void increment_token_counts_kernel(const std::int32_t* token_ids, std
+     if (index < count) { atomicAdd(&token_counts[token_ids[index]], 1); }
+ }
+ 
++// One block per row and vocabulary tile. The tokens among the row's drafts are set from their saved
++// raw logits after the tile's other tokens were adjusted, so each logit is adjusted exactly once.
++constexpr int kPenaltyBlock = 256;
++constexpr int kPenaltyTile  = 16384;
++
++__global__ void penalize_rows_kernel(float* logits, std::int32_t first_row,
++                                     const std::int32_t* drafts, const SamplingConfig* config) {
++    __shared__ float raw[kPenaltyMaxDrafts + 1];
++    const SamplingConfig& cfg = *config;
++    if (cfg.presence_penalty == 0.0f && cfg.frequency_penalty == 0.0f) { return; }
++    const int len = first_row + static_cast<int>(blockIdx.y);
++    const int lo  = static_cast<int>(blockIdx.x) * kPenaltyTile;
++    const int hi  = min(lo + kPenaltyTile, static_cast<int>(dims::kVocab));
++    const int tid = static_cast<int>(threadIdx.x);
++    float* row    = logits + static_cast<std::size_t>(blockIdx.y) * dims::kVocab;
++    const auto mine = [&](int j) { return j < len && drafts[j] >= lo && drafts[j] < hi; };
++    if (mine(tid)) { raw[tid] = row[drafts[tid]]; }
++    __syncthreads();
++    if (cfg.token_counts != nullptr) {
++        for (int v = lo + tid; v < hi; v += kPenaltyBlock) {
++            if (cfg.token_counts[v] > 0) { row[v] = sampling_adjusted_logit(row[v], v, cfg); }
++        }
++    }
++    __syncthreads();
++    // A token drafted twice is written twice with the same value.
++    if (mine(tid)) {
++        row[drafts[tid]] = sampling_adjusted_logit(raw[tid], drafts[tid], cfg, drafts, len);
++    }
++}
++
+ void check_route(std::int32_t token_domain, std::int32_t columns, const char* what) {
+     if (token_domain > dims::kVocab || !sampler_route_ok(token_domain, columns)) {
+         throw std::invalid_argument(std::string(what) +
+@@ -251,6 +281,18 @@ void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_do
+                   draft, workspace, workspace_bytes, stream, "sample_drafts");
+ }
+ 
++void penalize_rows(float* logits, std::int32_t rows, std::int32_t first_row,
++                   const std::int32_t* drafts, const SamplingConfig* config, cudaStream_t stream) {
++    if (rows <= 0) { return; }
++    if (first_row < 0 || first_row + rows - 1 > kPenaltyMaxDrafts) {
++        throw std::invalid_argument("penalize_rows: too many drafts");
++    }
++    const dim3 grid(static_cast<unsigned int>(div_up(static_cast<int>(dims::kVocab), kPenaltyTile)),
++                    static_cast<unsigned int>(rows));
++    penalize_rows_kernel<<<grid, kPenaltyBlock, 0, stream>>>(logits, first_row, drafts, config);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ void increment_token_counts(const std::int32_t* token_ids, std::int32_t count,
+                             std::int32_t* token_counts, cudaStream_t stream) {
+     if (count <= 0) { return; }
+diff --git a/src/model/runtime.cpp b/src/model/runtime.cpp
+index 07611c6..9eed6f0 100644
+--- a/src/model/runtime.cpp
++++ b/src/model/runtime.cpp
+@@ -322,6 +322,22 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+                                     loop_weights_.config().mixer_rank);
+         workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
+ 
++        if (options_.wide_copy > 0) {
++            // MTP and DMTP keep further draft state per step, and a loop adapter further passes.
++            if (options_.mtp || has_dmtp || loop_weights_.loaded()) {
++                spdlog::warn("long copy steps need DFlash2 or no drafter, and no loop adapter: off");
++                options_.wide_copy = 0;
++            } else {
++                options_.wide_copy   = std::min(options_.wide_copy, options_.prefill_chunk);
++                std::size_t undo     = 0;
++                const auto regions   = state_->snapshot_regions();
++                for (std::size_t i = 0; i < state_->undo_region_count(); ++i) {
++                    undo += (regions[i].bytes + 255) / 256 * 256;
++                }
++                wide_undo_ = DeviceBuffer(undo);
++            }
++        }
++
+         cublas_ = std::make_unique<kernels::CublasLtContext>();
+ 
+         // Keep the 19.07 GiB PLE table directly in VRAM on 48-96+ GB GPUs (zero page faults,
+@@ -528,6 +544,7 @@ void ModelRuntime::reset_sequence() {
+     rope_delta_ = 0;
+     last_rows_  = 0;
+     swa_gap_end_ = 0;
++    wide_position_ = -1;
+     reset_dflash_supplement();
+ }
+ 
+@@ -909,6 +926,58 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
+     if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
+ }
+ 
++void ModelRuntime::wide_read(std::span<const int32_t> tokens) {
++    const auto T = int32_t(tokens.size());
++    if (!wide_copy_ready() || wide_position_ >= 0) {
++        throw std::logic_error("wide_read: long copy steps are off or one is still open");
++    }
++    if (T < 2 || T > options_.wide_copy) throw std::invalid_argument("wide_read: token count");
++    if (position_ + int64_t(T) > options_.max_context) {
++        throw std::length_error("wide_read exceeds the context capacity");
++    }
++    state_->ensure_capacity(position_ + T);
++    // The last verify step's accepted columns may still wait to be folded into the state.
++    kernels::gdn_flush_pending(state_->gdn_pool(0), state_->gdn_records(0), 0, stream_, 0,
++                               dims::kGdnLayers);
++    const auto regions = state_->snapshot_regions();
++    auto* dst          = static_cast<unsigned char*>(wide_undo_.p);
++    for (std::size_t i = 0; i < state_->undo_region_count(); ++i) {
++        CUDA_CHECK(cudaMemcpyAsync(dst, regions[i].data, regions[i].bytes, cudaMemcpyDeviceToDevice,
++                                   stream_));
++        dst += (regions[i].bytes + 255) / 256 * 256;
++    }
++    wide_position_ = position_;
++    wide_history_  = history_;
++    prefill_chunk(tokens.data(), T, /*has_next=*/false, 0, nullptr, /*skip_swa=*/true);
++}
++
++void ModelRuntime::wide_keep() {
++    if (wide_position_ < 0) throw std::logic_error("wide_keep: no open wide_read");
++    if (dflash_weights_.loaded()) {
++        forward_->dflash_context_materialize(position_ - wide_position_, nullptr, nullptr,
++                                             wide_position_, stream_);
++    }
++    wide_position_ = -1;
++}
++
++void ModelRuntime::wide_replay(std::span<const int32_t> tokens) {
++    if (wide_position_ < 0) throw std::logic_error("wide_replay: no open wide_read");
++    if (tokens.empty() || int32_t(tokens.size()) >= position_ - wide_position_) {
++        throw std::invalid_argument("wide_replay: not a proper prefix of the tokens read");
++    }
++    const auto regions = state_->snapshot_regions();
++    const auto* src    = static_cast<const unsigned char*>(wide_undo_.p);
++    for (std::size_t i = 0; i < state_->undo_region_count(); ++i) {
++        CUDA_CHECK(cudaMemcpyAsync(regions[i].data, src, regions[i].bytes, cudaMemcpyDeviceToDevice,
++                                   stream_));
++        src += (regions[i].bytes + 255) / 256 * 256;
++    }
++    position_      = wide_position_;
++    history_       = wide_history_;
++    wide_position_ = -1;
++    prefill_chunk(tokens.data(), int32_t(tokens.size()), /*has_next=*/false, 0, nullptr);
++}
++
+ std::size_t ModelRuntime::snapshot_bytes() const {
+     std::size_t total = 0;
+     for (const auto& r : state_->snapshot_regions()) total += (r.bytes + 255) / 256 * 256;
+diff --git a/src/model/runtime.h b/src/model/runtime.h
+index cebcaf3..3df2c2e 100644
+--- a/src/model/runtime.h
++++ b/src/model/runtime.h
+@@ -50,6 +50,7 @@ struct RuntimeOptions {
+     bool enable_vision               = true;
+     int32_t logit_rows               = 16;
+     int read_threads                 = 8;
++    int32_t wide_copy                = 0;  // widest long-copy step (0 = off; see wide_read)
+     int32_t slots                    = 1;  // VRAM-resident sequence slots (1 = default)
+     // Prewarm part of the PLE table when RAM is short of the whole table plus 8 GiB (the engine,
+     // which pauses the prewarm while requests run). Tools keep the all-or-nothing prewarm.
+@@ -197,6 +198,22 @@ public:
+                  const VisionPrefillInput* vision  = nullptr);
+     [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
+ 
++    // Long copy steps (StepRunner::wide_step): reads `tokens` at the current position through the
++    // prefill kernels after saving, on the device, the state that is not position-addressed. The
++    // drafter's K/V rings are left alone until the number of right tokens is known. One of the
++    // two calls below must follow before anything else runs in this slot:
++    //  - wide_keep(): every token was right; writes the drafter's rows.
++    //  - wide_replay(tokens): only this prefix was right; puts the state back and reads it again.
++    // Positions past the prefix keep stale K/V, which the next tokens overwrite, as after an
++    // ordinary verify step with rejected drafts.
++    [[nodiscard]] bool wide_copy_ready() const noexcept { return wide_undo_.p != nullptr; }
++    [[nodiscard]] std::size_t wide_undo_bytes() const noexcept { return wide_undo_.bytes; }
++    void wide_read(std::span<const int32_t> tokens);
++    void wide_keep();
++    void wide_replay(std::span<const int32_t> tokens);
++    // After an error: forgets an open wide_read. The slot's sequence is lost; the caller drops it.
++    void wide_abandon() noexcept { wide_position_ = -1; }
++
+     // Next nonzero step sequence number of the bound slot (used by draft RNG). Each slot counts
+     // its own steps, so a sequence's draft draws do not depend on what other slots ran; with one
+     // slot this is 2.1's single counter. The value is domain-separated by the slot's draft stream
+@@ -315,6 +332,11 @@ private:
+     bool dflash_supp_dirty_        = true;
+     std::unique_ptr<PinnedHostBuffer> dflash_supp_stage_;
+     mutable DeviceBuffer snapshot_stage_;
++
++    // wide_read's undo copy: the bound slot's snapshot regions but the drafter rings.
++    DeviceBuffer wide_undo_;
++    int32_t wide_position_ = -1;  // position before the open wide_read (-1 = none open)
++    io::NgramHistory wide_history_{};
+ };
+ 
+ }  // namespace qwengine::model
+diff --git a/src/model/state.cpp b/src/model/state.cpp
+index 4936920..0e5ce5c 100644
+--- a/src/model/state.cpp
++++ b/src/model/state.cpp
+@@ -620,6 +620,24 @@ void ModelState::unspill_positions(const KvSpill& spill, int32_t to) {
+   CUDA_CHECK(cudaDeviceSynchronize());
+ }
+ 
++void ModelState::copy_positions(const ModelState& from, int32_t to) {
++  if (to <= 0 || &from == this) return;
++  if (to > from.mapped_tokens_ || from.capacity_ != capacity_ ||
++      from.pos_regions_.size() != pos_regions_.size()) {
++    throw std::invalid_argument("ModelState::copy_positions: invalid source");
++  }
++  ensure_capacity(to);
++  CUDA_CHECK(cudaDeviceSynchronize());
++  for (std::size_t i = 0; i < pos_regions_.size(); ++i) {
++    const std::size_t bytes = pos_regions_[i].bytes_below(to);
++    if (bytes == 0) continue;
++    CUDA_CHECK(cudaMemcpy(base_ + pos_regions_[i].offset, from.base_ + from.pos_regions_[i].offset,
++                          bytes, cudaMemcpyDeviceToDevice));
++  }
++  // Device-to-device copies may return before they finish.
++  CUDA_CHECK(cudaDeviceSynchronize());
++}
++
+ void ModelState::reset(cudaStream_t stream) {
+   std::size_t at = 0;
+   for (const PositionRegion& r : pos_regions_) {
+diff --git a/src/model/state.h b/src/model/state.h
+index ae5d545..f64f348 100644
+--- a/src/model/state.h
++++ b/src/model/state.h
+@@ -107,6 +107,9 @@ class ModelState {
+   [[nodiscard]] std::size_t spill_bytes(int32_t from, int32_t to) const;
+   void spill_positions(KvSpill& out, int32_t from, int32_t to) const;
+   void unspill_positions(const KvSpill& spill, int32_t to);
++  // Copies positions [0, to) of `from` (same options, [0, to) mapped there) into this state after
++  // mapping them. Synchronizes the device; everything outside the position regions is left alone.
++  void copy_positions(const ModelState& from, int32_t to);
+ 
+   // New sequence: zeroes everything outside position_regions (those are written before they
+   // are read, and their tails may hold elastic expert slots). GDN step control: source =
+@@ -166,7 +169,12 @@ class ModelState {
+     void* data;
+     std::size_t bytes;
+   };
++  // The first undo_region_count() regions are the ones a read that turns out wrong must put back;
++  // the drafter rings after them are only written once the right tokens are known.
+   [[nodiscard]] std::vector<Region> snapshot_regions() const;
++  [[nodiscard]] std::size_t undo_region_count() const noexcept {
++    return std::size_t(2 * loop_passes_ + 1 + num_qsa_caches_);
++  }
+ 
+  private:
+   struct VmmBacking;
+diff --git a/src/model/step_graph.cpp b/src/model/step_graph.cpp
+index d4c04c3..982c653 100644
+--- a/src/model/step_graph.cpp
++++ b/src/model/step_graph.cpp
+@@ -92,6 +92,12 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
+     }
+     active_slot_ = 0;
+     bind_slot_ptrs(0);
++    if (rt_.wide_copy_ready()) {
++        const std::size_t bytes = 2 * sizeof(int32_t) * std::size_t(rt_.options().wide_copy);
++        wide_tokens_            = DeviceBuffer(bytes);
++        wide_tokens_host_       = std::make_unique<PinnedHostBuffer>(bytes);
++        wide_config_            = DeviceBuffer(sizeof(k::SamplingConfig));
++    }
+ }
+ 
+ void StepRunner::bind_slot_ptrs(int32_t slot) {
+@@ -652,4 +658,116 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
+     return r;
+ }
+ 
++WideStepResult StepRunner::wide_step(int32_t anchor, std::span<const int32_t> drafts) {
++    if (!rt_.wide_copy_ready() || mtp_ || dmtp_) {
++        throw std::logic_error("wide_step: long copy steps are off");
++    }
++    const int32_t T = int32_t(drafts.size()) + 1;
++    cudaStream_t s  = rt_.stream();
++    Forward& fwd    = rt_.forward();
++    Workspace& ws   = rt_.ws();
++    std::vector<int32_t> read;
++    read.reserve(std::size_t(T));
++    read.push_back(anchor);
++    read.insert(read.end(), drafts.begin(), drafts.end());
++
++    WideStepResult r;
++    last_mtp_.fill(0);
++    last_mtp_count_ = 0;
++    try {
++        const auto t0 = std::chrono::steady_clock::now();
++        rt_.wide_read(read);
++        fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
++        auto* out            = static_cast<int32_t*>(wide_tokens_.p);
++        auto* out_host       = static_cast<int32_t*>(wide_tokens_host_->data());
++        const int32_t slice  = raw_greedy_ ? ws.options.logit_rows : kStepMaxTokens;
++        const std::size_t drafts_at = std::size_t(rt_.options().wide_copy);
++        auto* plain                 = static_cast<k::SamplingConfig*>(wide_config_.p);
++        if (!raw_greedy_) {
++            // penalize_rows() puts the penalties into the logits, and only the tokens that are kept
++            // may be counted: sample() gets a copy of the settings without either.
++            std::copy(drafts.begin(), drafts.end(), out_host + drafts_at);
++            CUDA_CHECK(cudaMemcpyAsync(out + drafts_at, out_host + drafts_at,
++                                       sizeof(int32_t) * drafts.size(), cudaMemcpyHostToDevice, s));
++            CUDA_CHECK(cudaMemcpyAsync(plain, config_dev_, sizeof(k::SamplingConfig),
++                                       cudaMemcpyDeviceToDevice, s));
++            CUDA_CHECK(cudaMemsetAsync(&plain->presence_penalty, 0, sizeof(float), s));
++            CUDA_CHECK(cudaMemsetAsync(&plain->frequency_penalty, 0, sizeof(float), s));
++            CUDA_CHECK(cudaMemsetAsync(&plain->token_counts, 0, sizeof(int32_t*), s));
++        }
++        const int32_t head   = ws.options.logit_rows;
++        for (int32_t h0 = 0; h0 < T; h0 += head) {
++            const int32_t rows = std::min(head, T - h0);
++            fwd.lm_head(ws.mix + std::size_t(h0) * dims::kHidden, rows, ws.logits, s);
++            if (!raw_greedy_) {
++                k::penalize_rows(ws.logits, rows, h0, out + drafts_at, config_dev_, s);
++            }
++            // sample()'s workspace holds kStepMaxTokens columns; argmax() needs none.
++            for (int32_t r0 = 0; r0 < rows; r0 += slice) {
++                const int32_t n     = std::min(slice, rows - r0);
++                const float* logits = ws.logits + std::size_t(r0) * dims::kVocab;
++                if (raw_greedy_) {
++                    k::argmax(logits, n, dims::kVocab, out + h0 + r0, s);
++                } else {
++                    k::sample(logits, n, dims::kVocab, plain, ws.positions + h0 + r0,
++                              k::kSamplePurposeDecode, out + h0 + r0, ws.sample_ws,
++                              ws.sample_ws_bytes, s);
++                }
++            }
++        }
++        auto* model = out_host;
++        CUDA_CHECK(cudaMemcpyAsync(model, out, sizeof(int32_t) * std::size_t(T),
++                                   cudaMemcpyDeviceToHost, s));
++        CUDA_CHECK(cudaStreamSynchronize(s));
++        const auto t1  = std::chrono::steady_clock::now();
++        r.pass_seconds = std::chrono::duration<double>(t1 - t0).count();
++
++        while (r.accepted < T - 1 && drafts[std::size_t(r.accepted)] == model[r.accepted]) {
++            ++r.accepted;
++        }
++        r.licensed.assign(model, model + r.accepted + 1);
++        if (!raw_greedy_) k::increment_token_counts(out, r.accepted + 1, token_counts_, s);
++        if (r.accepted == T - 1) {
++            rt_.wide_keep();
++        } else {
++            r.replayed = r.accepted + 1;
++            rt_.wide_replay(std::span<const int32_t>(read.data(), std::size_t(r.replayed)));
++            CUDA_CHECK(cudaStreamSynchronize(s));
++            r.replay_seconds =
++                std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
++        }
++    } catch (...) {
++        rt_.wide_abandon();
++        throw;
++    }
++    rt_.note_dflash_tokens(std::span<const int32_t>(read.data(), std::size_t(r.accepted + 1)));
++    return r;
++}
++
++StepResult StepRunner::redraft(int32_t anchor) {
++    if (!dflash_ || dmtp_ || rt_.options().max_context - rt_.position() < 1) return {};
++    cudaStream_t s = rt_.stream();
++    const auto t0  = std::chrono::steady_clock::now();
++    std::memset(in_host_, 0, sizeof(StepInDev));
++    in_host_->positions[0] = rt_.position() - 1;
++    in_host_->length       = rt_.position();
++    in_host_->seq          = rt_.next_seq();
++    in_host_->tokens[0]    = anchor;
++    step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
++    // The outputs an ordinary step would have left: one licensed token, which is the anchor.
++    CUDA_CHECK(cudaMemcpyAsync(out_dev_->licensed, in_dev_->tokens, sizeof(int32_t),
++                               cudaMemcpyDeviceToDevice, s));
++    step_finish_single(in_dev_, out_dev_, s);
++    rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
++    rt_.sync_dflash_supplement(s);
++    rt_.forward().dflash_draft_block(&out_dev_->anchor, &in_dev_->length, nullptr, &in_dev_->seq,
++                                     config_dev_, out_dev_->mtp_drafts, dists_->next,
++                                     rt_.options().dflash_use_draft_head, s);
++    step_draft_confidence(dists_->next, out_dev_, k::kDflashDraftSlots, s);
++    step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
++    CUDA_CHECK(cudaStreamSynchronize(s));
++    return finish(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
++                  /*draft=*/true);
++}
++
+ }  // namespace qwengine::model
+diff --git a/src/model/step_graph.h b/src/model/step_graph.h
+index 559296a..0040791 100644
+--- a/src/model/step_graph.h
++++ b/src/model/step_graph.h
+@@ -16,6 +16,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <span>
++#include <vector>
+ 
+ namespace qwengine::model {
+ 
+@@ -32,6 +33,15 @@ struct StepResult {
+   [[nodiscard]] std::span<const int32_t> tokens() const { return {licensed, std::size_t(count)}; }
+ };
+ 
++// One long copy step (StepRunner::wide_step).
++struct WideStepResult {
++  std::vector<int32_t> licensed;  // accepted drafts, then the model's own next token
++  int32_t accepted = 0;
++  int32_t replayed = 0;           // tokens read again after a wrong draft (0: all were right)
++  double pass_seconds = 0;        // launch -> every draft checked
++  double replay_seconds = 0;
++};
++
+ class StepRunner {
+  public:
+   StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics = false,
+@@ -72,6 +82,19 @@ class StepRunner {
+   // offering the previous MTP drafts only for some of their values would bias the output.
+   StepResult step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts = false);
+ 
++  // Long copy step: reads [anchor, drafts...] (up to RuntimeOptions::wide_copy tokens) in one pass
++  // of the prefill kernels, takes the model's token at every row (argmax, or sample() with the
++  // request's settings) and accepts the drafts that equal it, up to the first that does not. A
++  // draft is thus accepted with its probability under the model and replaced by the model's own
++  // draw otherwise, so sampled output keeps its distribution. The rows' logits come from the
++  // prefill kernels: where two tokens are nearly tied, greedy text can differ from an ordinary
++  // step's, as it can after a prompt is read in different chunks.
++  // Penalties are applied to each row with the drafts before it counted, as if they had been taken
++  // one by one. Not for requests with relaxed acceptance. Leaves no drafts behind: call redraft() before an ordinary step that wants them.
++  WideStepResult wide_step(int32_t anchor, std::span<const int32_t> drafts);
++  // DFlash2 drafts for `anchor`, the token at rt.position(), which no step has read yet.
++  StepResult redraft(int32_t anchor);
++
+   // Drops captured graphs (e.g. after the KV/state buffers were reallocated).
+   void reset_graphs();
+ 
+@@ -130,6 +153,10 @@ class StepRunner {
+   const uint32_t* ple_ready_mapped_ = nullptr;
+   std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
+   int32_t last_mtp_count_ = 0;
++  // I32 [2 * wide_copy]: the model's token at each row of a wide step, then the step's drafts.
++  DeviceBuffer wide_tokens_;
++  DeviceBuffer wide_config_;  // the request's SamplingConfig without its penalties and counts
++  std::unique_ptr<PinnedHostBuffer> wide_tokens_host_;
+ };
+ 
+ }  // namespace qwengine::model
+diff --git a/src/text/prompt_lookup.cpp b/src/text/prompt_lookup.cpp
+index 76770df..b2f0b55 100644
+--- a/src/text/prompt_lookup.cpp
++++ b/src/text/prompt_lookup.cpp
+@@ -317,6 +317,7 @@ std::uint32_t PromptLookup::propose(std::span<const TokenId> context, std::span<
+         }
+         proposal_.assign(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(ctx_count));
+         proposal_source_ = ProposalSource::Context;
++        proposal_begin_  = ctx_end + 1;
+         proposal_window_ = ctx_window;
+         proposal_match_  = ctx_match;
+         return static_cast<std::uint32_t>(ctx_count);
+diff --git a/src/text/prompt_lookup.h b/src/text/prompt_lookup.h
+index 50f2861..971b203 100644
+--- a/src/text/prompt_lookup.h
++++ b/src/text/prompt_lookup.h
+@@ -56,6 +56,12 @@ public:
+     class ContextIndex;
+     void swap_context(ContextIndex& other) noexcept;
+ 
++    // Position in the context of the last proposal's first token (0: no proposal, or one from the
++    // cross-request history).
++    [[nodiscard]] std::size_t context_source() const noexcept {
++        return proposal_source_ == ProposalSource::Context ? proposal_begin_ : 0;
++    }
++
+     void set_history_enabled(bool enabled) noexcept { history_enabled_ = enabled; }
+     [[nodiscard]] bool history_enabled() const noexcept { return history_enabled_; }
+     [[nodiscard]] bool last_proposal_from_history() const noexcept {
+@@ -114,6 +120,7 @@ private:
+     std::vector<TokenId> proposal_;
+     ProposalSource proposal_source_ = ProposalSource::None;
+     int proposal_window_            = -1;
++    std::size_t proposal_begin_     = 0; // context position of a Context proposal's first token
+     std::size_t proposal_match_     = 0; // tokens of the context suffix equal to the occurrence's
+ };
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 113a643..49553a5 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -48,6 +48,14 @@ target_link_libraries(test_loop PRIVATE
+   CUDA::cudart)
+ add_test(NAME loop COMMAND test_loop)
+ 
++add_executable(test_penalize_rows test_penalize_rows.cu)
++qwengine_internal_includes(test_penalize_rows)
++target_link_libraries(test_penalize_rows PRIVATE
++  qwengine_kernels_head
++  qwengine_core
++  CUDA::cudart)
++add_test(NAME penalize_rows COMMAND test_penalize_rows)
++
+ add_executable(test_draft_shape test_draft_shape.cu)
+ qwengine_internal_includes(test_draft_shape)
+ target_link_libraries(test_draft_shape PRIVATE
+@@ -94,3 +102,16 @@ target_link_libraries(test_batching PRIVATE
+   qwengine_core
+   CUDA::cudart)
+ add_test(NAME batching COMMAND test_batching)
++
++add_executable(test_prefix_slots test_prefix_slots.cpp)
++qwengine_internal_includes(test_prefix_slots)
++target_link_libraries(test_prefix_slots PRIVATE
++  qwengine_engine
++  qwengine_core
++  CUDA::cudart)
++add_test(NAME prefix_slots COMMAND test_prefix_slots)
++
++add_executable(test_wide_copy test_wide_copy.cpp)
++qwengine_internal_includes(test_wide_copy)
++target_link_libraries(test_wide_copy PRIVATE qwengine_speculation qwengine_text)
++add_test(NAME wide_copy COMMAND test_wide_copy)
+diff --git a/tests/test_batching.cu b/tests/test_batching.cu
+index 63421c1..27d8fec 100644
+--- a/tests/test_batching.cu
++++ b/tests/test_batching.cu
+@@ -1935,6 +1935,22 @@ void test_kv_spill(QsaKvFormat format, IdxKeys idx_keys) {
+     check(matches(part), "spill: partial restore is exact");
+     st.unspill_positions(spill, used);
+     check(matches(used), "spill: full restore is exact");
++    // Prefix copy into another slot's state, from VRAM and (split at `from`) from a spilled source.
++    const auto copied = [&](bool spilled) {
++        model::ModelState other(st.options());
++        other.copy_positions(st, spilled ? from : part);
++        if (spilled) other.unspill_positions(spill, part);
++        bool ok = other.mapped_tokens() >= part;
++        for (std::size_t r = 0; r < regions.size(); ++r) {
++            std::vector<unsigned char> h(regions[r].bytes_below(part));
++            CUDA_CHECK(cudaMemcpy(h.data(), other.base() + regions[r].offset, h.size(),
++                                  cudaMemcpyDeviceToHost));
++            ok = ok && std::memcmp(h.data(), want[r].data(), h.size()) == 0;
++        }
++        return ok;
++    };
++    check(copied(false), "prefix copy: exact");
++    check(copied(true), "prefix copy: exact from a spilled source");
+     std::vector<unsigned char> ple_after(ple_bytes);
+     CUDA_CHECK(cudaMemcpy(ple_after.data(), st.ple_conv_state(), ple_bytes, cudaMemcpyDeviceToHost));
+     check(ple_after == ple, "spill: state outside the position regions untouched");
+diff --git a/tests/test_penalize_rows.cu b/tests/test_penalize_rows.cu
+new file mode 100644
+index 0000000..22398b9
+--- /dev/null
++++ b/tests/test_penalize_rows.cu
+@@ -0,0 +1,134 @@
++// penalize_rows(): the penalties of a long copy step, against the way ordinary steps apply them.
++//   1. Every adjusted logit equals the CPU's raw - presence * (c > 0) - frequency * c, with the
++//      drafts before the row counted, bit for bit; without penalties nothing changes.
++//   2. sample() on the adjusted rows, with settings that have no penalties, draws the token that
++//      one sample() per row draws with the penalties and those drafts in token_counts.
++// Uses about 100 MiB of GPU memory.
++#include "core/model_dims.h"
++#include "kernels/head/head.h"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++
++namespace k    = qwengine::kernels;
++namespace dims = qwengine::dims;
++
++static int failures = 0;
++#define CU(x)                                                                                      \
++    do {                                                                                           \
++        const cudaError_t e = (x);                                                                 \
++        if (e != cudaSuccess) {                                                                    \
++            std::printf("CUDA error %s at line %d\n", cudaGetErrorString(e), __LINE__);            \
++            return 1;                                                                              \
++        }                                                                                          \
++    } while (0)
++
++int main() {
++    constexpr int kVocab = dims::kVocab, kRows = 32, kSlice = 8;
++    std::mt19937 rng(7);
++    std::normal_distribution<float> normal(0.0f, 2.0f);
++    std::vector<float> raw(std::size_t(kRows) * kVocab), got(raw.size());
++    for (auto& v : raw) v = normal(rng);
++    std::vector<int> drafts(k::kPenaltyMaxDrafts), counts(kVocab, 0), positions(kRows);
++    // Few distinct tokens, so that they repeat, with both ends of the vocabulary and tile edges.
++    const std::vector<int> pool{0, 5, 16383, 16384, 90000, 151643, 245759, 245760, kVocab - 1};
++    for (auto& d : drafts) d = rng() % 3 ? pool[rng() % pool.size()] : int(rng() % kVocab);
++    for (int i = 0; i < 3000; ++i) ++counts[rng() % kVocab];
++    counts[5] = 3, counts[16384] = 1;
++    for (int i = 0; i < kRows; ++i) positions[std::size_t(i)] = 1000 + i;
++
++    float *dlogits, *dsaved;
++    int *ddrafts, *dcounts, *dcounts1, *dpos, *dout, *dout1;
++    k::SamplingConfig *dcfg, *dplain, *dcfg1;
++    void* ws;
++    const std::size_t ws_bytes = k::sampling_workspace_bytes(kVocab, kSlice);
++    CU(cudaMalloc(&dlogits, raw.size() * 4));
++    CU(cudaMalloc(&dsaved, raw.size() * 4));
++    CU(cudaMalloc(&ddrafts, drafts.size() * 4));
++    CU(cudaMalloc(&dcounts, kVocab * 4));
++    CU(cudaMalloc(&dcounts1, kVocab * 4));
++    CU(cudaMalloc(&dpos, kRows * 4));
++    CU(cudaMalloc(&dout, kRows * 4));
++    CU(cudaMalloc(&dout1, kRows * 4));
++    CU(cudaMalloc(&dcfg, sizeof(k::SamplingConfig)));
++    CU(cudaMalloc(&dplain, sizeof(k::SamplingConfig)));
++    CU(cudaMalloc(&dcfg1, sizeof(k::SamplingConfig)));
++    CU(cudaMalloc(&ws, ws_bytes));
++    cudaStream_t s;
++    CU(cudaStreamCreate(&s));
++    CU(cudaMemcpy(dsaved, raw.data(), raw.size() * 4, cudaMemcpyHostToDevice));
++    CU(cudaMemcpy(ddrafts, drafts.data(), drafts.size() * 4, cudaMemcpyHostToDevice));
++    CU(cudaMemcpy(dpos, positions.data(), kRows * 4, cudaMemcpyHostToDevice));
++
++    struct Case {
++        float temperature, presence, frequency;
++        int first_row;
++    };
++    int checked = 0;
++    for (const Case c : {Case{0.7f, 0.3f, 0.0f, 0}, Case{0.7f, 1.5f, 0.0f, 96}, Case{0.0f, 1.5f, 0.0f, 32},
++                         Case{0.6f, 0.4f, 0.2f, 64}, Case{0.8f, -0.5f, 0.0f, 96}, Case{0.7f, 0.0f, 0.0f, 32}}) {
++        k::SamplingConfig cfg;
++        cfg.temperature = c.temperature, cfg.top_k = 20, cfg.top_p = 0.95f, cfg.seed = 11;
++        k::SamplingConfig plain = cfg;
++        cfg.presence_penalty = c.presence, cfg.frequency_penalty = c.frequency;
++        k::SamplingConfig one = cfg;
++        cfg.token_counts = dcounts, one.token_counts = dcounts1;
++        CU(cudaMemcpy(dcounts, counts.data(), kVocab * 4, cudaMemcpyHostToDevice));
++        CU(cudaMemcpy(dcfg, &cfg, sizeof cfg, cudaMemcpyHostToDevice));
++        CU(cudaMemcpy(dplain, &plain, sizeof plain, cudaMemcpyHostToDevice));
++        CU(cudaMemcpy(dcfg1, &one, sizeof one, cudaMemcpyHostToDevice));
++        CU(cudaMemcpy(dlogits, dsaved, raw.size() * 4, cudaMemcpyDeviceToDevice));
++        k::penalize_rows(dlogits, kRows, c.first_row, ddrafts, dcfg, s);
++        CU(cudaStreamSynchronize(s));
++        CU(cudaMemcpy(got.data(), dlogits, got.size() * 4, cudaMemcpyDeviceToHost));
++        long wrong = 0;
++        for (int r = 0; r < kRows; ++r) {
++            std::vector<int> n = counts;
++            for (int j = 0; j < c.first_row + r; ++j) ++n[std::size_t(drafts[std::size_t(j)])];
++            for (int v = 0; v < kVocab; ++v) {
++                const std::size_t at = std::size_t(r) * kVocab + v;
++                // volatile: one rounding per operation, as in two GPU instructions
++                volatile float x = raw[at];
++                if (n[v] > 0) x = x - c.presence;
++                const float a = c.frequency != 0.0f ? __builtin_fmaf(-c.frequency, float(n[v]), x) : x;
++                const float b = x - c.frequency * float(n[v]);
++                wrong += got[at] != a && got[at] != b;  // the compiler may fuse the last step
++            }
++        }
++        for (int r = 0; r < kRows; r += kSlice) {
++            k::sample(dlogits + std::size_t(r) * kVocab, kSlice, kVocab, dplain, dpos + r,
++                      k::kSamplePurposeDecode, dout + r, ws, ws_bytes, s);
++        }
++        std::vector<int> picks(kRows), ones(kRows);
++        for (int r = 0; r < kRows; ++r) {
++            std::vector<int> n = counts;
++            for (int j = 0; j < c.first_row + r; ++j) ++n[std::size_t(drafts[std::size_t(j)])];
++            CU(cudaStreamSynchronize(s));
++            CU(cudaMemcpy(dcounts1, n.data(), kVocab * 4, cudaMemcpyHostToDevice));
++            k::sample(dsaved + std::size_t(r) * kVocab, 1, kVocab, dcfg1, dpos + r,
++                      k::kSamplePurposeDecode, dout1 + r, ws, ws_bytes, s);
++        }
++        CU(cudaStreamSynchronize(s));
++        CU(cudaMemcpy(picks.data(), dout, kRows * 4, cudaMemcpyDeviceToHost));
++        CU(cudaMemcpy(ones.data(), dout1, kRows * 4, cudaMemcpyDeviceToHost));
++        int other = 0;
++        for (int r = 0; r < kRows; ++r) other += picks[std::size_t(r)] != ones[std::size_t(r)];
++        std::vector<int> after(kVocab);
++        CU(cudaMemcpy(after.data(), dcounts, kVocab * 4, cudaMemcpyDeviceToHost));
++        const bool counted = after != counts;
++        std::printf("temperature %.1f presence %.1f frequency %.1f from row %d: %ld wrong logits, %d "
++                    "other picks%s\n",
++                    c.temperature, c.presence, c.frequency, c.first_row, wrong, other,
++                    counted ? ", COUNTS CHANGED" : "");
++        failures += wrong > 0 || other > 0 || counted;
++        ++checked;
++    }
++    std::printf(failures ? "penalize_rows: %d of %d cases FAILED\n" : "penalize_rows: 0 of %d cases failed\n",
++                failures ? failures : checked, checked);
++    return failures != 0;
++}
+diff --git a/tests/test_prefix_slots.cpp b/tests/test_prefix_slots.cpp
+new file mode 100644
+index 0000000..a88a19e
+--- /dev/null
++++ b/tests/test_prefix_slots.cpp
+@@ -0,0 +1,134 @@
++// Host unit tests for the sequence slots' prefix cache: which slot a prompt gets and which snapshot
++// is replaced.
++#include "engine/session.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <vector>
++
++using namespace qwengine::engine;
++
++namespace {
++int failures = 0;
++
++void check(bool ok, const char* what) {
++    if (ok) return;
++    std::cerr << "FAIL: " << what << "\n";
++    ++failures;
++}
++
++bool picks(const std::vector<SlotView>& slots, std::int32_t keep, std::int32_t slot,
++           std::int32_t copy_from) {
++    const SlotPick p = pick_slot(slots, keep);
++    return p.slot == slot && p.copy_from == copy_from;
++}
++
++void test_pick_slot() {
++    const SlotView empty{};
++    // A 200K chat that shares a 10K system prompt with the new one.
++    const SlotView big{.empty = false, .reuse = 10240, .newest = 200000, .last_use = 5};
++    // The same chat's next turn.
++    const SlotView next{.empty = false, .reuse = 199990, .newest = 200000, .last_use = 5};
++    const SlotView old{.empty = false, .reuse = 0, .newest = 50000, .last_use = 2};
++    const SlotView recent{.empty = false, .reuse = 0, .newest = 50000, .last_use = 9};
++    SlotView busy = next;
++    busy.busy     = true;
++
++    check(picks({empty, empty}, 32768, 0, -1), "no chat: first empty slot");
++    check(picks({old, recent}, 32768, 0, -1), "no match, no empty slot: least recently used");
++    check(picks({old, empty, next}, 32768, 2, -1), "next turn stays in its slot");
++    check(picks({big, empty}, 0, 0, -1), "keep off: deepest match, as upstream");
++    check(picks({big, empty}, 32768, 1, 0), "keep on: long chat stays, prefix copied to empty slot");
++    check(picks({big, old}, 32768, 1, 0), "keep on: older chat gives way instead");
++    check(picks({big, recent}, 32768, 0, -1), "keep on: the long chat is itself the oldest");
++    check(picks({big, empty}, 200000, 0, -1), "less to lose than the limit: rewind in place");
++    const SlotView shorty{.empty = false, .reuse = 0, .newest = 512, .last_use = 9};
++    const SlotView shorter{.empty = false, .reuse = 0, .newest = 0, .last_use = 8};
++    check(picks({old, shorty, recent}, 32768, 1, -1), "keep on: a short one goes before an older chat");
++    check(picks({shorty, old, shorter}, 32768, 2, -1), "keep on: the least recently used short one");
++    check(picks({old, shorty}, 0, 0, -1), "keep off: least recently used, as upstream");
++    check(picks({shorty, empty}, 32768, 1, -1), "an empty slot goes before a short one");
++    check(picks({big, old, shorty}, 32768, 2, 0), "keep on: the shared prefix goes to the short slot");
++    // Four chats with a run of one-off prompts between their turns: three chats stay.
++    {
++        std::vector<SlotView> s(4);
++        std::uint64_t clock = 0;
++        for (auto& v : s) v = {.empty = false, .reuse = 0, .newest = 20000, .last_use = ++clock};
++        for (int i = 0; i < 20; ++i) {
++            const auto at = static_cast<std::size_t>(pick_slot(s, 32768).slot);
++            s[at]         = {.empty = false, .reuse = 0, .newest = 300, .last_use = ++clock};
++        }
++        check(std::count_if(s.begin(), s.end(), [](const SlotView& v) { return v.newest == 20000; }) == 3,
++              "a run of short prompts costs one chat its cache, not four");
++    }
++    check(picks({busy, old}, 32768, 1, -1), "busy slots are skipped");
++    check(picks({busy, busy}, 32768, -1, -1), "every slot busy");
++    check(picks({}, 32768, -1, -1), "no slots");
++}
++
++// Snapshots left after a prefill of `n` tokens with `slots` of them.
++std::vector<std::int32_t> after_prefill(std::int32_t n, std::size_t slots, std::uint32_t tail) {
++    std::vector<std::int32_t> pos;
++    std::vector<std::uint64_t> use;
++    std::uint64_t clock = 0;
++    for (std::int32_t p = kSnapshotInterval; p <= n; p += kSnapshotInterval) {
++        std::size_t at = pos.size();
++        if (at < slots) {
++            pos.push_back(0);
++            use.push_back(0);
++        } else {
++            at = pick_snapshot_victim(pos, use, tail);
++        }
++        pos[at] = p;
++        use[at] = ++clock;
++    }
++    return pos;
++}
++
++void test_snapshot_victim() {
++    const std::int32_t n = 256 * kSnapshotInterval;
++    for (const std::int32_t p : after_prefill(n, 16, 0)) {
++        check(p > n - 16 * kSnapshotInterval, "no spread: only the last snapshots stay");
++    }
++    const auto spread = after_prefill(n, 16, 4);
++    const auto held   = [&](std::int32_t p) {
++        return std::find(spread.begin(), spread.end(), p) != spread.end();
++    };
++    for (int k = 0; k < 4; ++k) check(held(n - k * kSnapshotInterval), "spread: the tail stays");
++    for (const std::int32_t p : {2048, 4096, 8192, 16384}) check(held(p), "spread: the opening stays");
++    // Any edit point has a snapshot at most a quarter of the prompt below it.
++    for (std::int32_t edit = n / 4; edit <= n; edit += kSnapshotInterval) {
++        std::int32_t best = 0;
++        for (const std::int32_t p : spread) {
++            if (p <= edit) best = std::max(best, p);
++        }
++        check(edit - best <= n / 4, "spread: a snapshot close below every edit point");
++    }
++    // The next turns of a chat add snapshots at odd positions: the opening still stays.
++    std::vector<std::int32_t> p = after_prefill(55164, 16, 4);
++    std::vector<std::uint64_t> used(p.size());
++    for (std::size_t i = 0; i < p.size(); ++i) used[i] = i + 1;
++    for (int turn = 0; turn < 40; ++turn) {
++        const std::size_t v = pick_snapshot_victim(p, used, 4);
++        p[v]                = 55164 + 21 * turn;
++        used[v]             = 100 + static_cast<std::uint64_t>(turn);
++    }
++    for (const std::int32_t at : {2048, 4096, 8192, 16384}) {
++        check(std::find(p.begin(), p.end(), at) != p.end(), "next turns: the opening stays");
++    }
++    const std::vector<std::int32_t> few{2048, 4096, 9000, 9100};
++    check(pick_snapshot_victim(few, std::vector<std::uint64_t>{1, 2, 3, 4}, 2) < 2,
++          "only opening snapshots left to replace: one of them goes");
++    const std::vector<std::int32_t> pos{100, 200};
++    const std::vector<std::uint64_t> use{7, 3};
++    check(pick_snapshot_victim(pos, use, 4) == 1, "fewer snapshots than the tail: LRU");
++}
++} // namespace
++
++int main() {
++    test_pick_slot();
++    test_snapshot_victim();
++    if (failures == 0) std::cout << "prefix slots: all checks passed\n";
++    return failures == 0 ? 0 : 1;
++}
+diff --git a/tests/test_text_and_spec.cpp b/tests/test_text_and_spec.cpp
+index bd84700..91cb341 100644
+--- a/tests/test_text_and_spec.cpp
++++ b/tests/test_text_and_spec.cpp
+@@ -234,6 +234,57 @@ void test_speculation_controller() {
+     std::cout << "  speculation_controller ok\n";
+ }
+ 
++void test_unused_drafts() {
++    using Ctrl = engine::SpeculationController;
++    engine::UnusedDraft unused;
++    const std::array<std::int32_t, 4> draft{1, 2, 3, 4}, other{9, 9, 9, 9};
++    const auto commit = [&](std::initializer_list<std::int32_t> t) {
++        return unused.commit(std::span<const std::int32_t>(t.begin(), t.size()));
++    };
++    require(!commit({1}), "nothing pending");
++    unused.begin(draft);
++    require(!commit({1}), "one match leaves it open");
++    unused.begin(other);  // ignored: the first is still being compared
++    auto o = commit({2, 7, 3});
++    require(o && o->offered == 4 && o->accepted == 2, "stops at the first difference");
++    unused.begin(draft);
++    o = commit({1, 2, 3, 4, 5});
++    require(o && o->accepted == 4, "all drafts matched");
++    unused.begin(draft);
++    unused.clear();
++    require(!commit({5}), "cleared");
++    unused.begin({});
++    require(!commit({5}), "no drafts, nothing pending");
++
++    // A text the drafter can't guess turns it off. When the next text suits it, it must come back.
++    Ctrl c(engine::SpeculationMode::Auto, Ctrl::kMaxDflashDrafts);
++    const auto run = [&](bool suits, int rounds, bool watch) {
++        int on = 0;
++        for (int i = 0; i < rounds; ++i) {
++            const auto d = c.decide(7, 0, 0.0f);
++            const int accepted = suits ? 5 : 0;
++            c.record_step(d.width(), 0.0028 + 0.0003 * d.width(), 0.0);
++            if (d.source == engine::SpecSource::Mtp) {
++                c.record_mtp_outcome(d.k, std::min(accepted, d.k));
++                ++on;
++            } else {
++                c.record_plain_round();
++                if (watch) c.record_unused_outcome({7, accepted});
++            }
++        }
++        return on;
++    };
++    run(false, 200, true);
++    const auto before = c.stats(engine::SpecSource::Mtp).rounds;
++    require(run(false, 100, true) == 0, "off on a text the drafter can't guess");
++    require(c.stats(engine::SpecSource::Mtp).rounds == before, "unused drafts are not rounds");
++    Ctrl saved = c;
++    require(run(true, 200, false) == 0, "without unused drafts it stays off");
++    c = saved;
++    require(run(true, 200, true) > 170, "with unused drafts it comes back");
++    std::cout << "  unused_drafts ok\n";
++}
++
+ void test_prompt_lookup_suffix_cache() {
+     text::PromptLookup pl;
+     require(pl.history_enabled(), "suffix cache enabled by default");
+@@ -730,6 +781,7 @@ int main() {
+     std::cout << "[test_text_and_spec]\n";
+     test_reasoning_effort_and_cli();
+     test_speculation_controller();
++    test_unused_drafts();
+     test_prompt_lookup_suffix_cache();
+     test_prompt_lookup_context_swap();
+     test_anthropic_messages_adapter();
+diff --git a/tests/test_wide_copy.cpp b/tests/test_wide_copy.cpp
+new file mode 100644
+index 0000000..7274544
+--- /dev/null
++++ b/tests/test_wide_copy.cpp
+@@ -0,0 +1,222 @@
++// Long copy steps, host side: following the copied place (CopyTracker), choosing the width
++// (WideCopyPolicy), and both together with PromptLookup on synthetic file edits.
++#include "engine/wide_copy.h"
++#include "text/prompt_lookup.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <span>
++#include <vector>
++
++using qwengine::engine::CopyTracker;
++using qwengine::engine::WideCopyPolicy;
++using Tokens = std::vector<std::int32_t>;
++
++namespace {
++
++int checks = 0;
++void require(bool ok, const char* what) {
++  ++checks;
++  if (!ok) {
++    std::fprintf(stderr, "FAILED: %s\n", what);
++    std::exit(1);
++  }
++}
++
++constexpr std::int32_t kStop = 248044;
++
++Tokens random_text(std::size_t n, unsigned seed, int vocab = 5000) {
++  std::mt19937 rng(seed);
++  Tokens t(n);
++  for (auto& x : t) x = std::int32_t(rng() % unsigned(vocab)) + 10;
++  return t;
++}
++
++void append(Tokens& to, const Tokens& from, std::size_t a, std::size_t b) {
++  to.insert(to.end(), from.begin() + std::ptrdiff_t(a), from.begin() + std::ptrdiff_t(b));
++}
++
++void test_tracker() {
++  const Tokens file = random_text(600, 1);
++  Tokens seq        = file;
++  CopyTracker t;
++  std::vector<std::int32_t> out(95);
++
++  append(seq, file, 100, 107);
++  t.advance(seq);
++  t.acquire(seq, 107);
++  require(!t.active(), "seven matching tokens are not enough");
++  seq.push_back(file[107]);
++  t.advance(seq);
++  t.acquire(seq, 108);
++  require(t.active() && t.source() == 108 && t.run() == 8, "eight are");
++  append(seq, file, 108, 140);
++  t.advance(seq);
++  require(t.active() && t.source() == 140 && t.run() == 40, "the run grows with the copy");
++  require(t.propose(seq, out, kStop) == 95 &&
++              std::equal(out.begin(), out.end(), file.begin() + 140),
++          "the proposal continues the copied text");
++
++  // A wrong hint never becomes a source.
++  CopyTracker w;
++  w.advance(seq);
++  w.acquire(seq, 300);
++  require(!w.active(), "a hint that does not match is ignored");
++  w.acquire(seq, seq.size() + 5);
++  require(!w.active(), "a hint past the end is ignored");
++
++  // One changed token: the copy is lost, then found again right after the edit.
++  seq.push_back(9);
++  t.advance(seq);
++  t.acquire(seq, 0);
++  require(!t.active() && t.propose(seq, out, kStop) == 0, "a changed token ends the run");
++  append(seq, file, 141, 144);
++  t.advance(seq);
++  t.acquire(seq, 0);
++  require(!t.active(), "three tokens do not resume it");
++  seq.push_back(file[144]);
++  t.advance(seq);
++  t.acquire(seq, 0);
++  require(t.active() && t.source() == 145 && t.run() == 4, "four near the break do");
++
++  // Text stops at a control token and at the end of the sequence.
++  Tokens ctl = file;
++  ctl[150]   = kStop + 2;
++  append(ctl, file, 100, 140);
++  CopyTracker c;
++  c.advance(ctl);
++  c.acquire(ctl, 140);
++  require(c.active() && c.propose(ctl, out, kStop) == 10, "control tokens are not copied wide");
++  Tokens tail = file;
++  append(tail, file, 560, 590);
++  CopyTracker e;
++  e.advance(tail);
++  e.acquire(tail, 590);
++  const std::size_t known = e.propose(tail, out, kStop);
++  require(known == 40, "the proposal ends with the known sequence");
++
++  // A shorter sequence (another chat in the slot) starts over.
++  Tokens other = random_text(50, 2);
++  e.advance(other);
++  require(!e.active() && e.run() == 0, "a new sequence resets the tracker");
++}
++
++// Two look-alike blocks: the most recent occurrence of the last tokens is in the second block, but
++// the reply is copying the first.
++void test_lookalikes() {
++  Tokens block = random_text(200, 3);
++  Tokens first = block, second = block;
++  first[120]  = 7;
++  second[120] = 8;
++  Tokens seq  = first;
++  append(seq, second, 0, second.size());
++  CopyTracker t;
++  Tokens reply = first;
++  std::vector<std::int32_t> out(95);
++  append(seq, reply, 0, 20);
++  t.advance(seq);
++  t.acquire(seq, 20);  // the caller's hint names the first block
++  append(seq, reply, 20, 119);
++  t.advance(seq);
++  require(t.active() && t.source() == 119, "still in the first block");
++  t.propose(seq, out, kStop);
++  require(out[1] == 7, "it proposes the first block's own token");
++}
++
++void test_policy() {
++  const double narrow = 0.0052;
++  require(WideCopyPolicy(0).choose(500, 500, narrow) == 0, "off by default");
++  require(WideCopyPolicy(5).max_width() == WideCopyPolicy::kMinWidth &&
++              WideCopyPolicy(4000).max_width() == WideCopyPolicy::kMaxWidth,
++          "the width is clamped");
++  WideCopyPolicy p(96);
++  require(p.choose(0, 500, narrow) == 0 && p.choose(8, 500, narrow) == 0,
++          "a short run stays with ordinary steps");
++  require(p.choose(400, 500, narrow) == 95, "a long run takes the widest step");
++  require(p.choose(400, 40, narrow) == 40, "no wider than the text left");
++  require(p.choose(400, 10, narrow) == 0, "a short rest stays with ordinary steps");
++  int last = 0;
++  for (std::size_t run = 1; run < 1000; ++run) {
++    const int k = p.choose(run, 500, narrow);
++    require(k >= last && k <= 95, "the width never shrinks as the run grows");
++    last = k;
++  }
++  WideCopyPolicy slow(96);
++  for (int i = 0; i < 60; ++i) slow.record(96, 0.100, 20, 0.080);
++  require(slow.choose(4000, 500, narrow) == 0, "wide steps that measure slow are not used");
++  WideCopyPolicy stall(96);
++  stall.record(96, 5.0, 0, 0.0);
++  require(stall.choose(400, 500, narrow) == 95, "one stall does not switch them off");
++  WideCopyPolicy fast(96);
++  for (int i = 0; i < 60; ++i) fast.record(96, 0.006, 20, 0.004);
++  require(fast.pass_seconds(96) < 0.007 && fast.replay_seconds(20) < 0.005, "the times are learned");
++}
++
++// The engine's loop with a perfect stand-in for the model: whatever is proposed, the committed
++// text is `reply`, and a long copy step never commits more than the room left.
++void test_edits() {
++  const Tokens file = random_text(3000, 4);
++  for (unsigned seed = 0; seed < 40; ++seed) {
++    std::mt19937 rng(seed);
++    Tokens reply;
++    std::size_t at = 0;
++    while (at < file.size()) {
++      const std::size_t stretch = 1 + rng() % 600;
++      const std::size_t end     = std::min(file.size(), at + stretch);
++      append(reply, file, at, end);
++      const Tokens added = random_text(rng() % 12, seed * 100 + unsigned(at));
++      append(reply, added, 0, added.size());
++      at = end + rng() % 6;
++    }
++    Tokens seq = file;
++    qwengine::text::PromptLookup lookup;
++    lookup.set_history_enabled(false);
++    CopyTracker track;
++    WideCopyPolicy policy(96);
++    std::size_t done = 0, wide = 0, steps = 0, wide_tokens = 0;
++    std::vector<std::int32_t> text(127);
++    while (done < reply.size()) {
++      ++steps;
++      const std::size_t room = reply.size() - done;
++      track.advance(seq);
++      if (!track.active()) {
++        std::int32_t next = 0;
++        lookup.propose(seq, std::span<std::int32_t>(&next, 1));
++        track.acquire(seq, lookup.context_source());
++      }
++      std::size_t commit = 1;
++      const std::size_t known =
++          track.propose(seq, std::span<std::int32_t>(text.data(), std::min<std::size_t>(95, room - 1)), kStop);
++      const int k = policy.choose(track.run(), known, 0.0052);
++      require(std::size_t(k) < room, "a step stays within the output budget");
++      if (k > 0) {
++        ++wide;
++        std::size_t ok = 0;
++        while (ok < std::size_t(k) && text[ok] == reply[done + ok]) ++ok;
++        commit = ok + 1;
++        wide_tokens += commit;
++      } else {
++        commit = std::min<std::size_t>(room, 5);
++      }
++      append(seq, reply, done, done + commit);
++      done += commit;
++    }
++    require(std::equal(reply.begin(), reply.end(), seq.begin() + std::ptrdiff_t(file.size())),
++            "the reply comes out whole");
++    require(wide > 0 && wide_tokens * 2 > reply.size(), "most of an edited file is copied wide");
++    require(steps * 9 < reply.size(), "in far fewer steps than eight tokens at a time");
++  }
++}
++
++}  // namespace
++
++int main() {
++  test_tracker();
++  test_lookalikes();
++  test_policy();
++  test_edits();
++  std::printf("wide_copy: %d checks passed\n", checks);
++  return 0;
++}

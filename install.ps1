@@ -8,7 +8,7 @@
     if ($LASTEXITCODE -ne 0) { throw 'Open a working WSL distro before installing.' }
     & wsl.exe -e bash -lc 'nvidia-smi -L'
     if ($LASTEXITCODE -ne 0) { throw 'WSL cannot see the GPU. Check the Windows driver.' }
-    $names = 'HF_TOKEN','OC_HF_REVISION','OC_GPU','OC_DIR','OC_PORT','OC_HOST','OC_CTX','OC_KV','OC_MODEL_ID','OC_MODEL_DIR','OC_DRY_RUN','OC_NO_SERVICE','OC_THINK_BUDGET'
+    $names = 'HF_TOKEN','OC_HF_REVISION','OC_GPU','OC_DIR','OC_PORT','OC_HOST','OC_CTX','OC_KV','OC_MODEL_ID','OC_MODEL_DIR','OC_PROFILE','OC_USERS','OC_DRAFT_DIR','OC_DRY_RUN','OC_NO_SERVICE','OC_THINK_BUDGET'
     $original = $env:WSLENV
     try {
         $pass = ($names | Where-Object { Test-Path "env:$_" }) -join ':'

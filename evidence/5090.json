@@ -158,5 +158,101 @@
         "result": "DFlash2 (stock RadixArk and our BE-matched drafter) vs MTP on these weights: code about level (712-807 vs 736-750), prose about 25% lower (375-394 vs 505-518). MTP kept."
       }
     }
+  },
+  "coding_profile_2026_12_23": {
+    "date": "2026-12-23",
+    "device": "RTX 5090",
+    "note": "Same weights, one session, reply cache off. standard: engine c1a62a3, MTP. coding: engine 9ebc60f with patches/qwengine-9ebc60f-coding.patch, Mix-DFlash2 drafter, up to 4 requests at once, guess limit 0.5/1. Speeds in tok/s. Edits exactly right out of 8.",
+    "standard": {
+      "speeds": {
+        "code": 783.0,
+        "prose": 531.0,
+        "chat": 599.0,
+        "other": 443.0,
+        "thinking, code": 702.0,
+        "thinking, prose": 607.0,
+        "thinking, chat": 567.0,
+        "thinking, other": 506.0,
+        "file edits": 1291.0,
+        "1 users": 808.0,
+        "2 users": 783.0,
+        "4 users": 702.0,
+        "8 users": 678.0,
+        "32K prompts": 636.0,
+        "32K first word, s": 2.37,
+        "128K prompts": 621.0,
+        "128K first word, s": 9.78
+      },
+      "edits_right": 6,
+      "peak_gpu_mib": 28824
+    },
+    "coding": {
+      "speeds": {
+        "code": 883.0,
+        "prose": 513.0,
+        "chat": 614.0,
+        "other": 454.0,
+        "thinking, code": 663.0,
+        "thinking, prose": 591.0,
+        "thinking, chat": 546.0,
+        "thinking, other": 504.0,
+        "file edits": 1947.0,
+        "1 users": 995.0,
+        "2 users": 1084.0,
+        "4 users": 1258.0,
+        "8 users": 1275.0,
+        "32K prompts": 654.0,
+        "32K first word, s": 1.44,
+        "128K prompts": 610.0,
+        "128K first word, s": 6.07
+      },
+      "edits_right": 5,
+      "scores_gsm8k200_mmlu400": [
+        195,
+        300
+      ],
+      "peak_gpu_mib": 30692
+    },
+    "change_percent": {
+      "code": 12.8,
+      "prose": -3.4,
+      "chat": 2.5,
+      "other": 2.5,
+      "thinking, code": -5.6,
+      "thinking, prose": -2.6,
+      "thinking, chat": -3.7,
+      "thinking, other": -0.4,
+      "file edits": 50.8,
+      "1 users": 23.1,
+      "2 users": 38.4,
+      "4 users": 79.2,
+      "8 users": 88.1,
+      "32K prompts": 2.8,
+      "32K first word, s": -39.2,
+      "128K prompts": -1.8,
+      "128K first word, s": -37.9
+    },
+    "not_offered": {
+      "note": "The unpatched engine 9ebc60f with the BE-DFlash2 drafter. Its drafter stayed mostly off for about 77 requests after text in other languages.",
+      "speeds": {
+        "code": 811.0,
+        "prose": 491.0,
+        "chat": 554.0,
+        "other": 345.0,
+        "thinking, code": 342.0,
+        "thinking, prose": 331.0,
+        "thinking, chat": 334.0,
+        "thinking, other": 330.0,
+        "file edits": 1243.0,
+        "1 users": 716.0,
+        "2 users": 957.0,
+        "4 users": 1048.0,
+        "8 users": 1014.0,
+        "32K prompts": 623.0,
+        "32K first word, s": 1.88,
+        "128K prompts": 597.0,
+        "128K first word, s": 7.18
+      }
+    }
   }
 }

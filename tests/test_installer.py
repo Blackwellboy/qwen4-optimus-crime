@@ -10,6 +10,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "8f001637e742ccd6643af192587ce64819c5442d36198d7652af4bcd4d1143d2"
+DRAFT_PINS = ["62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+              "862df26e2887e8735b2265e4b9089f605e25e79730ec739a43aef92262df29d8"]
 
 
 class Install(unittest.TestCase):
@@ -31,6 +33,13 @@ class Install(unittest.TestCase):
         (self.model / 'SHA256SUMS').write_text(manifest)
         script = (ROOT / 'install.sh').read_text()
         self.assertEqual(script.count(PIN), 1)
+        self.draft = self.home / 'draft'
+        self.draft.mkdir()
+        for name in ('config.json', 'model.safetensors'):
+            (self.draft / name).write_bytes(b'ok')
+        for pin in DRAFT_PINS:
+            self.assertEqual(script.count(pin), 1)
+            script = script.replace(pin, hashlib.sha256(b'ok').hexdigest())
         (self.home / 'install.sh').write_text(script.replace(PIN, hashlib.sha256(manifest.encode()).hexdigest()))
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
@@ -39,9 +48,15 @@ class Install(unittest.TestCase):
                         OC_DIR=str(self.oc), OC_PORT=str(port), OC_MODEL_DIR=str(self.model))
         self.mock('c++', 'exit 0')
         self.mock('df', 'printf "header\\nfs 0 0 999999999\\n"')
-        self.mock('git', 'echo c1a62a3a3608133bd67b91aabde4379273b08288')
+        # The standard build lives in qwengine, the coding profile in qwengine-coding-<patch>, each at its own commit.
+        self.mock('git', 'case "$2" in */qwengine) echo c1a62a3a3608133bd67b91aabde4379273b08288;; '
+                         '*/qwengine-coding-*) echo 9ebc60fed2468f26c6f17504699d852be572229b;; *) exit 1;; esac')
         self.mock('.venv/bin/python', 'exit 0', self.oc)
         self.mock('qwengine/build-install/apps/qwengine-serve', 'exit 0', self.oc)
+        patch = (ROOT / 'patches/qwengine-9ebc60f-coding.patch').read_bytes()
+        self.coding_dir = 'qwengine-coding-' + hashlib.sha256(patch).hexdigest()[:8]
+        self.mock(self.coding_dir + '/build-install/apps/qwengine-serve', 'exit 0', self.oc)
+        self.coding = dict(OC_PROFILE='coding', OC_DRAFT_DIR=str(self.draft))
         self.mock('nvidia-smi', """
 case "$*" in
  *memory.total*) echo '0, Smaller, 8.9, 24000, 590'; echo '1, RTX 5090, 12.0, 32768, 590';;
@@ -87,6 +102,57 @@ esac""")
         subprocess.run(['bash', '-n', self.start], check=True)
         self.assertTrue(self.unit.exists())
         self.assertIn('--user enable optimus-crime', (self.home / 'calls').read_text())
+
+    def test_standard_is_unchanged(self):
+        self.install(True, OC_DRY_RUN='1')
+        text = self.start.read_text()
+        self.assertIn('/qwengine/build-install/', text)
+        self.assertIn('--ctx 524288 --kv k8v8 --spec auto --default-thinking-budget 16384 "$@"', text)
+        for word in ('dflash', 'slots', 'QWENGINE_', 'coding'):
+            self.assertNotIn(word, text)
+
+    def test_coding(self):
+        self.install(True, **self.coding)
+        text = self.start.read_text()
+        subprocess.run(['bash', '-n', self.start], check=True)
+        self.assertIn(f'/{self.coding_dir}/build-install/', text)
+        self.assertIn(f'--dflash-dir {self.draft} --slots 4 --max-active 4 --max-batch 4 --snapshots 16 --default-thinking-budget', text)
+        for word in ('QWENGINE_FP8_A8_MIN_T=1000000000', 'QWENGINE_SPEC_CONF=0.5/1', 'QWENGINE_WIDE_COPY=128', 'QWENGINE_SNAPSHOT_SPREAD=4'):
+            self.assertIn(word, text)
+
+    def test_coding_patch(self):
+        # The hash in install.sh is the shipped patch, and a different patch stops the build before anything is compiled.
+        patch = (ROOT / 'patches/qwengine-9ebc60f-coding.patch').read_bytes()
+        self.assertIn('CODING_PATCH_SHA=' + hashlib.sha256(patch).hexdigest(), (ROOT / 'install.sh').read_text())
+        (self.oc / self.coding_dir / 'build-install/apps/qwengine-serve').unlink()
+        self.mock('git', 'exit 0')
+        self.mock('curl', 'while [[ $# -gt 0 ]]; do [[ "$1" != -o ]] || echo other > "$2"; shift; done')
+        self.assertIn('Wrong patch file', self.install(**self.coding).stderr)
+
+    def test_disk_when_weights_are_here(self):
+        self.mock('df', 'printf "header\\nfs 0 0 12582912\\n"')
+        self.install(OC_MODEL_DIR='')
+        (self.oc / 'model').mkdir()
+        (self.oc / 'model/.oc-revision').write_text('x')
+        self.assertNotIn('GB free; this needs', self.install(OC_MODEL_DIR='').stderr)
+
+    def test_switch_and_back(self):
+        self.install(True, OC_DRY_RUN='1')
+        before = self.start.read_text()
+        self.install(True, OC_DRY_RUN='1', **{**self.coding, 'OC_USERS': '2'})
+        self.assertIn('--slots 2 --max-active 2 --max-batch 2', self.start.read_text())
+        self.install(True, OC_DRY_RUN='1')
+        self.assertEqual(self.start.read_text(), before)
+
+    def test_bad_build_options(self):
+        for options in [dict(OC_PROFILE='fast'), dict(OC_USERS='2'), dict(OC_DRAFT_DIR=str(self.draft)),
+                        *(dict(self.coding, OC_USERS=n) for n in ('0', '5', 'x')), dict(self.coding, FREE='30500')]:
+            with self.subTest(options=options):
+                self.install(**options)
+
+    def test_bad_drafter(self):
+        (self.draft / 'model.safetensors').write_bytes(b'bad')
+        self.install(**self.coding)
 
     def test_dry(self):
         self.install(True, OC_DRY_RUN='1')
@@ -151,7 +217,10 @@ class HfApi:
 def hf_hub_download(repo, name, revision):
     assert revision == '42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2'
     return Path('weights') / name
-def snapshot_download(repo, revision, local_dir, max_workers, allow_patterns):
+def snapshot_download(repo, revision, local_dir, allow_patterns, max_workers=0):
+    if 'DFlash2' in repo:
+        assert revision != '42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2'
+        return shutil.copytree('draft', local_dir, dirs_exist_ok=True)
     assert allow_patterns == ['SHA256SUMS','data']
     assert revision == '42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2'
     shutil.copytree('weights',local_dir,dirs_exist_ok=True)
@@ -161,6 +230,9 @@ def snapshot_download(repo, revision, local_dir, max_workers, allow_patterns):
         self.install(**args, OC_HF_REVISION='short')
         self.install(**args, PARTIAL="1")
         self.install(True, **args)
+        self.assertFalse((self.oc/'drafter').exists())
+        self.install(True, **args, OC_PROFILE='coding')
+        self.assertTrue((self.oc/'drafter/model.safetensors').exists())
         self.assertEqual((self.oc/'model/.oc-revision').read_text().strip(), '42ff13d20aff2ae1c0686f725fdc63edbe1c7ad2')
 
     def test_background_real_http_rollback(self):
