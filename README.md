@@ -58,12 +58,10 @@ Optimus Crime serves Qwen4-35B-A3B (35B total, 3B active MoE) on a single RTX 50
 [qwengine](https://github.com/satellitedown/qwengine). The routed experts are our own NVFP4 quantization of the original
 model; the attention weights are UkisAI's Swift post-train with Spellbreaker's uncensor edit added; the drafter is the MTP head
 from Qwen's 7 Dec 2026 update. Compared with our previous 5090 build (BE, same engine, same run) it writes about 7% faster,
-thinks about 16% less, and scores similarly on GSM8K and MMLU. It is the build our own 5090 serves since 13 Dec 2026.
+thinks about 16% less, and scores similarly on GSM8K and MMLU. Our own 5090 served it from 13 December 2026 and has moved to newer builds since.
 
-Sister builds: [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway) (**coming soon** — DGX Spark release candidates in final testing) and
-[Grand Theft Autoregressive](https://github.com/Blackwellboy/qwen4-grand-theft-autoregressive) (the same Swift + Spellbreaker
-weights on a DGX Spark; private for now), [Spellbreaking Bad](https://github.com/Blackwellboy/qwen4-spellbreaking-bad),
-[Basalt and Battery](https://github.com/Blackwellboy/qwen4-basalt-and-battery). Earlier 5090 build:
+Sister build: [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway-release) (the same Swift + Spellbreaker
+attention on a DGX Spark, released 14 December). Earlier 5090 build:
 [qwen4-be-5090](https://github.com/Blackwellboy/qwen4-be-5090).
 
 ## Build components
@@ -87,8 +85,7 @@ and configs). The shards still contain the previous attention tensors, which the
 ## Performance
 
 One RTX 5090 (32 GB), WSL2 on Windows 11, qwengine `8d8d559`, one user, fresh held-out prompts, 13 Dec 2026. All three builds
-ran in the same session with the same harness. Source: `rtx5090/optimus-crime-2026-12-13/` on the findings branch of
-Blackwellboy/qwen4-dense-weight-quant.
+ran in the same session with the same harness. Source: [`evidence/5090.json`](evidence/5090.json).
 
 | Measure | **Optimus Crime** | Spellbreaker only | BE (previous build) |
 |---|---|---|---|
@@ -128,12 +125,11 @@ We also tried upstream's DFlash2 drafter (stock and a BE-matched one) on these w
 | Total tok/s | 718-784 | 698-769 | 608-693 | 595-674 |
 | Time to first token, median (worst) | 0.03 s | 0.3 s (0.6 s) | 0.9 s (1.8 s) | 2.0 s (4.6 s) |
 
-qwengine runs one request at a time; extra users queue. Uncensor results (judge, labels only) are in the findings file above
-and `quality/REFUSAL-CHECK.md`.
+qwengine runs one request at a time; extra users queue.
 
 ## The coding profile (optional)
 
-Same weights, with a newer engine, our engine changes and a different drafter. It is what our own 5090 runs. **Pick it for coding, agents,
+Same weights, with a newer engine, our engine changes and a different drafter. Our own 5090 runs a newer version of it. **Pick it for coding, agents,
 file edits or several users. Stay on the standard profile for one person mostly writing prose or thinking through problems, or for prompts
 over 128K tokens, which we have not measured on it.**
 
@@ -216,8 +212,7 @@ Thinking is on by default (capped at 16,384 tokens; `OC_THINK_BUDGET` changes it
 | Hardware | How | Measured | Status |
 |---|---|---|---|
 | **RTX 5090 (32 GB)** | this repo | 753 code / 505 prose tok/s | tested |
-| DGX Spark (GB10, 128 GB) | [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway): same Swift + Spellbreaker attention on the ALDRISE engine | 208 code / 107 prose tok/s baseline (13 Dec); tuned release candidates in final testing | coming soon |
-| DGX Spark (GB10, 128 GB) | [Grand Theft Autoregressive](https://github.com/Blackwellboy/qwen4-grand-theft-autoregressive): Basalt engine, also reads images | 181 code / 106 prose tok/s, 1 user greedy (13 Dec) | tested, private |
+| DGX Spark (GB10, 128 GB) | [Swift Getaway](https://github.com/Blackwellboy/qwen4-swift-getaway-release): same Swift + Spellbreaker attention on the ALDRISE engine | see its page | released 14 December |
 | RTX PRO 6000 Blackwell and other sm_120 cards with 32 GB+ | this repo; qwengine supports them | not measured | untested |
 | Smaller cards (8-24 GB) | none for Swift + Spellbreaker yet. A Spellbreaker-only GGUF (IQ4_XS, 31.8 GB) exists privately, without Swift | | not yet |
 
